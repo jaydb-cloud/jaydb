@@ -292,3 +292,94 @@ func TestDialHonoursCallerContext(t *testing.T) {
 		t.Errorf("dial ignored the caller's context: took %v", elapsed)
 	}
 }
+
+func TestComputeAuth_NoColonBoundaryCollision(t *testing.T) {
+	ts := time.Now().Unix()
+	r1 := InterQueryReq{Op: OpGet, TS: ts, Namespace: "org1", Key: "a:b"}
+	r2 := InterQueryReq{Op: OpGet, TS: ts, Namespace: "org1:a", Key: "b"}
+	if computeAuth("shared-secret", r1) == computeAuth("shared-secret", r2) {
+		t.Fatal("HMAC collision across Namespace/Key colon boundary")
+	}
+}
+
+func TestServeUnknownNamespaceDoesNotFallbackToLegacyHandler(t *testing.T) {
+	n := &Node{
+		cfg: NodeConfig{DBHandler: &nsHandler{name: "legacy", objs: map[string][]byte{"k": []byte(`"secret"`)}}},
+		ctx: context.Background(),
+	}
+	resp := n.serve(InterQueryReq{Namespace: "unregistered-tenant", Op: OpGet, Key: "k"})
+	if resp.Err == "" {
+		t.Fatalf("expected error for unregistered non-empty namespace, got object %+v", resp.Object)
+	}
+	if resp.Object != nil {
+		t.Fatalf("must not fall back to legacy DBHandler for non-empty namespace")
+	}
+}
+
+func TestClusterMTLSAndEncryptedGossipRoundTrip(t *testing.T) {
+	const secret = "super-secret-cluster-key-12345"
+	n1, err := NewNode(NodeConfig{
+		NodeName:      "sec-node-1",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		ClusterSecret: secret,
+		Ring:          sharding.NewRing(16, 2),
+	})
+	if err != nil {
+		t.Fatalf("NewNode 1: %v", err)
+	}
+	defer n1.Close()
+
+	n2, err := NewNode(NodeConfig{
+		NodeName:      "sec-node-2",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		JoinAddrs:     []string{n1.GossipAddr()},
+		ClusterSecret: secret,
+		Ring:          sharding.NewRing(16, 2),
+	})
+	if err != nil {
+		t.Fatalf("NewNode 2: %v", err)
+	}
+	defer n2.Close()
+
+	n1.RegisterHandler("tenant-a", &nsHandler{name: "tenant-a", objs: map[string][]byte{"hello": []byte(`"world"`)}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	resp, err := n2.ExecuteInterQuery(ctx, n1.SelfMeshAddr(), InterQueryReq{
+		Namespace: "tenant-a",
+		Op:        OpGet,
+		Key:       "hello",
+	})
+	if err != nil {
+		t.Fatalf("mTLS ExecuteInterQuery failed: %v", err)
+	}
+	if resp.Err != "" || resp.Object == nil || string(resp.Object.Value) != `"world"` {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+
+	// A node with a different secret must fail the mTLS handshake.
+	rogue, err := NewNode(NodeConfig{
+		NodeName:      "rogue-node",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		ClusterSecret: "wrong-secret",
+		Ring:          sharding.NewRing(16, 2),
+	})
+	if err != nil {
+		t.Fatalf("NewNode rogue: %v", err)
+	}
+	defer rogue.Close()
+
+	if _, err := rogue.ExecuteInterQuery(ctx, n1.SelfMeshAddr(), InterQueryReq{
+		Namespace: "tenant-a",
+		Op:        OpGet,
+		Key:       "hello",
+	}); err == nil {
+		t.Fatal("expected rogue node with wrong ClusterSecret to fail mTLS connection")
+	}
+}

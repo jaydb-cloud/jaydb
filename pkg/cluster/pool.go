@@ -68,6 +68,28 @@ func NewPeerPool(parentCtx context.Context, cfg PeerPoolConfig, parentNode *Node
 	return p
 }
 
+func (p *PeerPool) dialPeer(ctx context.Context) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   p.cfg.DialTimeout,
+		KeepAlive: 15 * time.Second,
+	}
+	if p.cfg.TLSConfig != nil {
+		tlsDialer := &tls.Dialer{
+			NetDialer: dialer,
+			Config:    p.cfg.TLSConfig,
+		}
+		return tlsDialer.DialContext(ctx, "tcp", p.cfg.TargetAddr)
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", p.cfg.TargetAddr)
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+	return conn, nil
+}
+
 // EnsureConnected warms up the pool with active, pre-opened TCP connections.
 func (p *PeerPool) EnsureConnected(ctx context.Context) error {
 	p.mu.RLock()
@@ -76,11 +98,6 @@ func (p *PeerPool) EnsureConnected(ctx context.Context) error {
 		return ErrPeerPoolClosed
 	}
 	p.mu.RUnlock()
-
-	dialer := &net.Dialer{
-		Timeout:   p.cfg.DialTimeout,
-		KeepAlive: 15 * time.Second,
-	}
 
 	for i := 0; i < p.cfg.PoolSize; i++ {
 		select {
@@ -103,12 +120,9 @@ func (p *PeerPool) EnsureConnected(ctx context.Context) error {
 			return nil
 		}
 
-		conn, err := dialer.DialContext(ctx, "tcp", p.cfg.TargetAddr)
+		conn, err := p.dialPeer(ctx)
 		if err != nil {
 			return err
-		}
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.SetNoDelay(true)
 		}
 
 		p.mu.RLock()
@@ -145,16 +159,9 @@ func (p *PeerPool) GetConn(ctx context.Context) (net.Conn, error) {
 			return conn, nil
 		default:
 			// No idle connection available; dial a fresh one
-			dialer := &net.Dialer{
-				Timeout:   p.cfg.DialTimeout,
-				KeepAlive: 15 * time.Second,
-			}
-			conn, err := dialer.DialContext(ctx, "tcp", p.cfg.TargetAddr)
+			conn, err := p.dialPeer(ctx)
 			if err != nil {
 				return nil, fmt.Errorf("dial peer %s: %w", p.cfg.TargetAddr, err)
-			}
-			if tc, ok := conn.(*net.TCPConn); ok {
-				_ = tc.SetNoDelay(true)
 			}
 			return conn, nil
 		}
@@ -235,8 +242,8 @@ type MeshPool struct {
 	mu         sync.RWMutex
 	peers      map[string]*PeerPool
 	poolSize   int
-	tlsConfig  *tls.Config // Deprecated: kept for backwards compatibility
-	quicConfig any         // Deprecated: kept for backwards compatibility
+	tlsConfig  *tls.Config
+	quicConfig any // Deprecated: kept for backwards compatibility
 	dialTo     time.Duration
 	streamTo   time.Duration // Deprecated: kept for backwards compatibility
 	ctx        context.Context
@@ -290,6 +297,7 @@ func (m *MeshPool) AddPeer(targetAddr string) {
 
 	cfg := PeerPoolConfig{
 		TargetAddr:  targetAddr,
+		TLSConfig:   m.tlsConfig,
 		PoolSize:    m.poolSize,
 		DialTimeout: m.dialTo,
 	}

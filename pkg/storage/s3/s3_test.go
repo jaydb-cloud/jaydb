@@ -128,4 +128,20 @@ func TestS3Driver_CAS_Mock(t *testing.T) {
 	if readObj.ETag != obj2.ETag {
 		t.Fatalf("expected ETag %s, got %s", obj2.ETag, readObj.ETag)
 	}
+
+	// 6. Conditional delete with wrong ETag must fail with ErrVersionMismatch and leave object intact
+	if err := driver.Delete(ctx, "doc1", `"stale-etag"`); err != storage.ErrVersionMismatch {
+		t.Fatalf("conditional delete wrong ETag: expected ErrVersionMismatch, got %v", err)
+	}
+	if _, err := driver.Get(ctx, "doc1"); err != nil {
+		t.Fatalf("object should still exist after failed conditional delete: %v", err)
+	}
+
+	// 7. Conditional delete with matching ETag succeeds
+	if err := driver.Delete(ctx, "doc1", obj2.ETag); err != nil {
+		t.Fatalf("conditional delete matching ETag: unexpected error %v", err)
+	}
+	if _, err := driver.Get(ctx, "doc1"); err != storage.ErrNotFound {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
 }
