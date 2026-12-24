@@ -17,8 +17,8 @@ const (
 
 	// Defensive pre-allocation caps on binary mesh frames so an unauthenticated
 	// or malformed peer cannot trigger multi-gigabyte heap allocations.
-	maxFrameFieldSize = 4096      // 4 KiB cap for auth, namespace, key, etag, error
-	maxFrameValueSize = 64 << 20  // 64 MiB cap for document values
+	maxFrameFieldSize = 4096     // 4 KiB cap for auth, namespace, key, etag, error
+	maxFrameValueSize = 64 << 20 // 64 MiB cap for document values
 )
 
 var (
