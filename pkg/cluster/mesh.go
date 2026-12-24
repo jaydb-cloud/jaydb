@@ -2,13 +2,19 @@ package cluster
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"strconv"
 	"sync"
@@ -120,6 +126,8 @@ const (
 	defaultDialTimeout       = 3 * time.Second
 	defaultStreamOpenTimeout = 100 * time.Millisecond
 	defaultRequestTimeout    = 10 * time.Second
+	defaultIdleReadTimeout   = 60 * time.Second
+	maxInboundMeshConns      = 1024
 )
 
 func (c NodeConfig) dialTimeout() time.Duration {
@@ -150,6 +158,7 @@ type Node struct {
 	meshLn    net.Listener
 	ring      *sharding.Ring
 	meshPool  *MeshPool
+	connSem   chan struct{}
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
@@ -183,8 +192,9 @@ func (n *Node) UnregisterHandler(namespace string) {
 	delete(n.handlers, namespace)
 }
 
-// handlerFor resolves the handler serving namespace. An empty namespace maps to
-// the legacy single DBHandler so embedded single-database callers keep working.
+// handlerFor resolves the handler serving namespace. Only an empty namespace maps to
+// the legacy single DBHandler so embedded single-database callers keep working
+// without misrouting unknown non-empty namespaces.
 func (n *Node) handlerFor(namespace string) (Handler, bool) {
 	n.handlersMu.RLock()
 	h, ok := n.handlers[namespace]
@@ -193,7 +203,7 @@ func (n *Node) handlerFor(namespace string) (Handler, bool) {
 		return h, true
 	}
 
-	if n.cfg.DBHandler != nil {
+	if namespace == "" && n.cfg.DBHandler != nil {
 		return n.cfg.DBHandler, true
 	}
 	return nil, false
@@ -239,6 +249,59 @@ func (ed *eventDelegate) NotifyUpdate(n *memberlist.Node) {
 	}
 }
 
+// deriveClusterTLS deterministically derives a mutually authenticated TLS 1.3
+// server/client pair from ClusterSecret so nodes sharing the secret automatically
+// encrypt and authenticate inter-node mesh traffic without external PKI.
+func deriveClusterTLS(secret string) (serverCfg *tls.Config, clientCfg *tls.Config, err error) {
+	seed := sha256.Sum256([]byte("jaydb-mesh-tls-v1:" + secret))
+	priv := ed25519.NewKeyFromSeed(seed[:])
+	pub := priv.Public().(ed25519.PublicKey)
+
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "jaydb-cluster-mesh"},
+		NotBefore:             time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:              time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		DNSNames:              []string{"jaydb-cluster-mesh"},
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		return nil, nil, fmt.Errorf("derive cluster TLS cert: %w", err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse cluster TLS cert: %w", err)
+	}
+
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+
+	tlsCert := tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  priv,
+		Leaf:        leaf,
+	}
+
+	serverCfg = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{tlsCert},
+		ClientCAs:    pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	}
+	clientCfg = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{tlsCert},
+		RootCAs:      pool,
+		ServerName:   "jaydb-cluster-mesh",
+	}
+	return serverCfg, clientCfg, nil
+}
+
 // NewNode initializes a cluster Node.
 func NewNode(cfg NodeConfig) (*Node, error) {
 	if cfg.BindAddr == "" {
@@ -256,25 +319,39 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 		meshPort = cfg.QuicPort
 	}
 
+	var serverTLS, clientTLS *tls.Config
+	if cfg.ClusterSecret != "" {
+		var err error
+		serverTLS, clientTLS, err = deriveClusterTLS(cfg.ClusterSecret)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{
 		cfg:      cfg,
 		ring:     cfg.Ring,
+		connSem:  make(chan struct{}, maxInboundMeshConns),
 		ctx:      ctx,
 		cancel:   cancel,
 		handlers: make(map[string]Handler),
 	}
 
-	// 1. Setup TCP Mesh Listener
+	// 1. Setup TCP Mesh Listener (wrapped in mTLS 1.3 when ClusterSecret is set)
 	meshAddr := fmt.Sprintf("%s:%d", cfg.BindAddr, meshPort)
-	meshLn, err := net.Listen("tcp", meshAddr)
+	rawLn, err := net.Listen("tcp", meshAddr)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("mesh tcp listen error on %s: %w", meshAddr, err)
 	}
+	var meshLn net.Listener = rawLn
+	if serverTLS != nil {
+		meshLn = tls.NewListener(rawLn, serverTLS)
+	}
 	n.meshLn = meshLn
 
-	n.meshPort, err = portFromAddr(meshLn.Addr())
+	n.meshPort, err = portFromAddr(rawLn.Addr())
 	if err != nil {
 		_ = meshLn.Close()
 		cancel()
@@ -282,7 +359,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 	n.quicPort = n.meshPort
 
-	n.meshPool = NewMeshPool(ctx, cfg.PoolSize, nil, cfg.dialTimeout(), cfg.streamOpenTimeout(), n)
+	n.meshPool = NewMeshPool(ctx, cfg.PoolSize, clientTLS, cfg.dialTimeout(), cfg.streamOpenTimeout(), n)
 
 	n.wg.Add(1)
 	go n.acceptLoop()
@@ -296,6 +373,10 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	mlConfig.BindAddr = cfg.BindAddr
 	mlConfig.BindPort = cfg.BindPort
 	mlConfig.Events = &eventDelegate{node: n}
+	if cfg.ClusterSecret != "" {
+		gossipKey := sha256.Sum256([]byte("jaydb-memberlist-v1:" + cfg.ClusterSecret))
+		mlConfig.SecretKey = gossipKey[:]
+	}
 
 	// Advertise the resolved mesh port
 	meta := make([]byte, 2)
@@ -381,6 +462,12 @@ func (n *Node) acceptLoop() {
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
 		}
+		select {
+		case n.connSem <- struct{}{}:
+		default:
+			_ = conn.Close()
+			continue
+		}
 		n.wg.Add(1)
 		go n.handleConn(conn)
 	}
@@ -388,9 +475,13 @@ func (n *Node) acceptLoop() {
 
 func (n *Node) handleConn(conn net.Conn) {
 	defer n.wg.Done()
+	defer func() {
+		<-n.connSem
+	}()
 	defer conn.Close()
 
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(defaultIdleReadTimeout))
 		req, err := readBinaryReq(conn)
 		if err != nil {
 			return
@@ -398,6 +489,7 @@ func (n *Node) handleConn(conn net.Conn) {
 
 		resp := n.serve(req)
 
+		_ = conn.SetWriteDeadline(time.Now().Add(n.cfg.requestTimeout()))
 		if err := writeBinaryResp(conn, resp); err != nil {
 			return
 		}
@@ -637,18 +729,27 @@ func (n *Node) Close() error {
 	return nil
 }
 
+func writeLenPrefixed(h interface{ Write([]byte) (int, error) }, s string) {
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(s)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write([]byte(s))
+}
+
 func computeAuth(secret string, req InterQueryReq) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	valHash := sha256.Sum256(req.Value)
-	canonical := fmt.Sprintf("%s:%d:%s:%s:%s:%d",
-		req.Namespace,
-		req.Op,
-		req.Key,
-		req.ExpectedETag,
-		hex.EncodeToString(valHash[:]),
-		req.TS,
-	)
-	mac.Write([]byte(canonical))
+
+	writeLenPrefixed(mac, "jaydb-mesh-auth-v2")
+	writeLenPrefixed(mac, req.Namespace)
+	_, _ = mac.Write([]byte{byte(req.Op)})
+	writeLenPrefixed(mac, req.Key)
+	writeLenPrefixed(mac, req.ExpectedETag)
+	_, _ = mac.Write(valHash[:])
+	var tsBuf [8]byte
+	binary.BigEndian.PutUint64(tsBuf[:], uint64(req.TS))
+	_, _ = mac.Write(tsBuf[:])
+
 	return hex.EncodeToString(mac.Sum(nil))
 }
 

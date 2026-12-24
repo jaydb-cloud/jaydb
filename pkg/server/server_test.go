@@ -307,3 +307,51 @@ func TestServer_ForwardsViaTCPMesh(t *testing.T) {
 		t.Fatalf("expected ErrNotFound on node 1 after delete, got %v", err)
 	}
 }
+
+func TestServer_SecurityHardening(t *testing.T) {
+	memStore := memory.NewDriver()
+	database, err := db.Open(db.Options{
+		Storage:       memStore,
+		ShardingDepth: 2,
+	})
+	if err != nil {
+		t.Fatalf("failed to open db: %v", err)
+	}
+	srv, err := NewServer(Options{DB: database})
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+
+	// 1. Traversal and malformed keys must be rejected by validateKeyOrPrefix and HTTP handler
+	for _, bad := range []string{"../secret", "a/../b", "a/./b", "a\\b", "bad\x00key", "."} {
+		if msg := validateKeyOrPrefix(bad, false); msg == "" {
+			t.Errorf("validateKeyOrPrefix(%q, false) = \"\", want rejection reason", bad)
+		}
+	}
+	for _, uri := range []string{"/v1/kv/a\\b", "/v1/kv/bad%00key", "/v1/list/a\\b"} {
+		ctx := &fasthttp.RequestCtx{}
+		ctx.Request.Header.SetMethod(fasthttp.MethodGet)
+		ctx.Request.SetRequestURI(uri)
+		srv.HandleRequest(ctx)
+		if ctx.Response.StatusCode() != fasthttp.StatusBadRequest {
+			t.Errorf("GET %s: got %d, want 400", uri, ctx.Response.StatusCode())
+		}
+	}
+
+	// 2. Non-GET methods on /v1/list/ must return 405 Method Not Allowed
+	listPost := &fasthttp.RequestCtx{}
+	listPost.Request.Header.SetMethod(fasthttp.MethodPost)
+	listPost.Request.SetRequestURI("/v1/list/users")
+	srv.HandleRequest(listPost)
+	if listPost.Response.StatusCode() != fasthttp.StatusMethodNotAllowed {
+		t.Errorf("POST /v1/list/users: got %d, want 405", listPost.Response.StatusCode())
+	}
+
+	// 3. Unknown HTTP methods must normalize to OTHER for Prometheus labels
+	if got := normalizeMethodLabel("ARBITRARY_ATTACK_METHOD_12345"); got != "OTHER" {
+		t.Errorf("normalizeMethodLabel arbitrary = %q, want OTHER", got)
+	}
+	if got := normalizeMethodLabel("GET"); got != "GET" {
+		t.Errorf("normalizeMethodLabel GET = %q, want GET", got)
+	}
+}

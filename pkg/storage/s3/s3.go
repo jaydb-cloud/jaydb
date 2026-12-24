@@ -22,24 +22,31 @@ import (
 	"github.com/avivklas/jaydb/pkg/storage"
 )
 
+// defaultMaxObjectSize caps S3 GetObject body reads when Config.MaxObjectSize is unset.
+const defaultMaxObjectSize int64 = 100 << 20 // 100 MiB
+
 // Config defines connection details for an S3 / S3-compatible bucket endpoint.
 type Config struct {
-	Endpoint     string // e.g. "https://s3.amazonaws.com" or "http://localhost:9000"
-	Bucket       string
-	Region       string
-	AccessKey    string
-	SecretKey    string
-	SessionToken string
-	Prefix       string
-	HTTPClient   *http.Client
+	Endpoint            string // e.g. "https://s3.amazonaws.com" or "http://localhost:9000"
+	Bucket              string
+	Region              string
+	AccessKey           string
+	SecretKey           string
+	SessionToken        string
+	Prefix              string
+	HTTPClient          *http.Client
+	ExpectedBucketOwner string // Optional AWS account ID expected to own Bucket
+	MaxObjectSize       int64  // Optional cap on GetObject body size (defaults to 100 MiB)
 }
 
 // Driver implements storage.Driver using official AWS SDK v2 for S3 with SigV4 and IAM role support.
 type Driver struct {
-	cfg    Config
-	client *s3.Client
-	bucket string
-	prefix string
+	cfg                 Config
+	client              *s3.Client
+	bucket              string
+	prefix              string
+	expectedBucketOwner *string
+	maxObjectSize       int64
 }
 
 // NewDriver initializes a new AWS SDK v2 S3 storage driver.
@@ -70,7 +77,7 @@ func NewDriver(cfg Config) (storage.Driver, error) {
 
 	if cfg.AccessKey != "" && cfg.SecretKey != "" {
 		opts = append(opts, config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, sessionToken)))
-	} else if cfg.Endpoint != "" || cfg.HTTPClient != nil {
+	} else if cfg.Endpoint != "" {
 		opts = append(opts, config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("dummy-key", "dummy-secret", "")))
 	}
 
@@ -87,12 +94,22 @@ func NewDriver(cfg Config) (storage.Driver, error) {
 	})
 
 	prefix := strings.Trim(cfg.Prefix, "/")
+	var expectedOwner *string
+	if owner := strings.TrimSpace(cfg.ExpectedBucketOwner); owner != "" {
+		expectedOwner = aws.String(owner)
+	}
+	maxObjSize := cfg.MaxObjectSize
+	if maxObjSize <= 0 {
+		maxObjSize = defaultMaxObjectSize
+	}
 
 	return &Driver{
-		cfg:    cfg,
-		client: s3Client,
-		bucket: cfg.Bucket,
-		prefix: prefix,
+		cfg:                 cfg,
+		client:              s3Client,
+		bucket:              cfg.Bucket,
+		prefix:              prefix,
+		expectedBucketOwner: expectedOwner,
+		maxObjectSize:       maxObjSize,
 	}, nil
 }
 
@@ -108,8 +125,9 @@ func (d *Driver) Get(ctx context.Context, key string) (*storage.Object, error) {
 	defer trace.StartRegion(ctx, "s3.get").End()
 	s3Key := d.resolveKey(key)
 	out, err := d.client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(d.bucket),
-		Key:    aws.String(s3Key),
+		Bucket:              aws.String(d.bucket),
+		Key:                 aws.String(s3Key),
+		ExpectedBucketOwner: d.expectedBucketOwner,
 	})
 	if err != nil {
 		var noKey *types.NoSuchKey
@@ -126,10 +144,13 @@ func (d *Driver) Get(ctx context.Context, key string) (*storage.Object, error) {
 	defer out.Body.Close()
 
 	bodyRegion := trace.StartRegion(ctx, "s3.read_body")
-	data, err := io.ReadAll(out.Body)
+	data, err := io.ReadAll(io.LimitReader(out.Body, d.maxObjectSize+1))
 	bodyRegion.End()
 	if err != nil {
 		return nil, fmt.Errorf("s3 read body failed: %w", err)
+	}
+	if int64(len(data)) > d.maxObjectSize {
+		return nil, fmt.Errorf("s3 object %q exceeds maximum allowed size (%d bytes)", key, d.maxObjectSize)
 	}
 
 	etag := ""
@@ -155,9 +176,10 @@ func (d *Driver) Put(ctx context.Context, key string, value []byte, expectedETag
 	defer trace.StartRegion(ctx, "s3.put").End()
 	s3Key := d.resolveKey(key)
 	input := &s3.PutObjectInput{
-		Bucket: aws.String(d.bucket),
-		Key:    aws.String(s3Key),
-		Body:   bytes.NewReader(value),
+		Bucket:              aws.String(d.bucket),
+		Key:                 aws.String(s3Key),
+		Body:                bytes.NewReader(value),
+		ExpectedBucketOwner: d.expectedBucketOwner,
 	}
 
 	if expectedETag == storage.MatchAnyETag {
@@ -222,11 +244,37 @@ func (d *Driver) Put(ctx context.Context, key string, value []byte, expectedETag
 func (d *Driver) Delete(ctx context.Context, key string, expectedETag string) error {
 	defer trace.StartRegion(ctx, "s3.delete").End()
 	s3Key := d.resolveKey(key)
-	_, err := d.client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: aws.String(d.bucket),
-		Key:    aws.String(s3Key),
-	})
+	input := &s3.DeleteObjectInput{
+		Bucket:              aws.String(d.bucket),
+		Key:                 aws.String(s3Key),
+		ExpectedBucketOwner: d.expectedBucketOwner,
+	}
+	if expectedETag != "" && expectedETag != storage.MatchAnyETag {
+		cleanETag := strings.Trim(expectedETag, `"`)
+		input.IfMatch = aws.String(fmt.Sprintf(`"%s"`, cleanETag))
+	}
+	_, err := d.client.DeleteObject(ctx, input)
 	if err != nil {
+		var noKey *types.NoSuchKey
+		var notFound *types.NotFound
+		if errors.As(err, &noKey) || errors.As(err, &notFound) {
+			return storage.ErrNotFound
+		}
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) {
+			switch apiErr.ErrorCode() {
+			case "PreconditionFailed", "412":
+				return storage.ErrVersionMismatch
+			case "NoSuchKey", "NotFound", "404":
+				return storage.ErrNotFound
+			case "AccessDenied":
+				if expectedETag != "" && expectedETag != storage.MatchAnyETag {
+					return fmt.Errorf(
+						"s3 conditional delete denied for %q: If-Match requires both s3:DeleteObject "+
+							"and s3:GetObject on this bucket: %w", s3Key, err)
+				}
+			}
+		}
 		return fmt.Errorf("s3 delete failed: %w", err)
 	}
 	return nil
@@ -236,8 +284,9 @@ func (d *Driver) List(ctx context.Context, prefix string, opts storage.ListOptio
 	defer trace.StartRegion(ctx, "s3.list").End()
 	s3Prefix := d.resolveKey(prefix)
 	input := &s3.ListObjectsV2Input{
-		Bucket: aws.String(d.bucket),
-		Prefix: aws.String(s3Prefix),
+		Bucket:              aws.String(d.bucket),
+		Prefix:              aws.String(s3Prefix),
+		ExpectedBucketOwner: d.expectedBucketOwner,
 	}
 	if opts.Limit > 0 {
 		input.MaxKeys = aws.Int32(int32(opts.Limit))

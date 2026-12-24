@@ -61,10 +61,10 @@ type ListCache struct {
 	max    int
 
 	mu    sync.Mutex
-	items map[string]*list.Element // key.String() -> *list.Element(*listCacheEntry)
+	items map[ListCacheKey]*list.Element // key -> *list.Element(*listCacheEntry)
 	lru   *list.List
 
-	sfCalls sync.Map // map[string]*listSingleflightCall
+	sfCalls sync.Map // map[ListCacheKey]*listSingleflightCall
 
 	// Metrics
 	hits          uint64
@@ -89,7 +89,7 @@ func NewListCache(driver storage.Driver, cfg ListConfig) *ListCache {
 		driver: driver,
 		ttl:    ttl,
 		max:    max,
-		items:  make(map[string]*list.Element),
+		items:  make(map[ListCacheKey]*list.Element),
 		lru:    list.New(),
 	}
 }
@@ -103,12 +103,11 @@ func (c *ListCache) ListPage(ctx context.Context, prefix string, opts storage.Li
 		Cursor: opts.Cursor,
 		Limit:  opts.Limit,
 	}
-	mapKey := k.String()
 
 	// 1. Fast path: check cache
 	now := time.Now()
 	c.mu.Lock()
-	if el, found := c.items[mapKey]; found {
+	if el, found := c.items[k]; found {
 		entry := el.Value.(*listCacheEntry)
 		if c.ttl <= 0 || now.Sub(entry.lastAccessed) < c.ttl {
 			entry.lastAccessed = now
@@ -119,13 +118,13 @@ func (c *ListCache) ListPage(ctx context.Context, prefix string, opts storage.Li
 		}
 		// Expired: remove immediately
 		c.lru.Remove(el)
-		delete(c.items, mapKey)
+		delete(c.items, k)
 	}
 	c.mu.Unlock()
 
 	// 2. Singleflight coalescing for concurrent misses
 	call := &listSingleflightCall{done: make(chan struct{})}
-	actual, loaded := c.sfCalls.LoadOrStore(mapKey, call)
+	actual, loaded := c.sfCalls.LoadOrStore(k, call)
 	if loaded {
 		atomic.AddUint64(&c.sfHits, 1)
 		sfCall := actual.(*listSingleflightCall)
@@ -143,13 +142,13 @@ func (c *ListCache) ListPage(ctx context.Context, prefix string, opts storage.Li
 	atomic.AddUint64(&c.misses, 1)
 
 	defer func() {
-		c.sfCalls.Delete(mapKey)
+		c.sfCalls.Delete(k)
 		close(call.done)
 	}()
 
 	// Re-check cache under lock: another leader may have admitted right before LoadOrStore
 	c.mu.Lock()
-	if el, found := c.items[mapKey]; found {
+	if el, found := c.items[k]; found {
 		entry := el.Value.(*listCacheEntry)
 		if c.ttl <= 0 || time.Since(entry.lastAccessed) < c.ttl {
 			entry.lastAccessed = time.Now()
@@ -175,7 +174,7 @@ func (c *ListCache) ListPage(ctx context.Context, prefix string, opts storage.Li
 	// 3. Admit to cache
 	c.mu.Lock()
 	now = time.Now()
-	if el, found := c.items[mapKey]; found {
+	if el, found := c.items[k]; found {
 		entry := el.Value.(*listCacheEntry)
 		entry.items = copyMetas(metas)
 		entry.nextCursor = next
@@ -190,12 +189,12 @@ func (c *ListCache) ListPage(ctx context.Context, prefix string, opts storage.Li
 				break
 			}
 			oldEntry := oldest.Value.(*listCacheEntry)
-			delete(c.items, oldEntry.key.String())
+			delete(c.items, oldEntry.key)
 			c.lru.Remove(oldest)
 			atomic.AddUint64(&c.evictions, 1)
 		}
 
-		c.items[mapKey] = c.lru.PushFront(&listCacheEntry{
+		c.items[k] = c.lru.PushFront(&listCacheEntry{
 			key:          k,
 			items:        copyMetas(metas),
 			nextCursor:   next,
@@ -228,7 +227,7 @@ func (c *ListCache) InvalidateKey(key string) {
 	for _, el := range toRemove {
 		entry := el.Value.(*listCacheEntry)
 		c.lru.Remove(el)
-		delete(c.items, entry.key.String())
+		delete(c.items, entry.key)
 		atomic.AddUint64(&c.invalidations, 1)
 	}
 }
@@ -251,7 +250,7 @@ func (c *ListCache) InvalidatePrefix(prefix string) {
 	for _, el := range toRemove {
 		entry := el.Value.(*listCacheEntry)
 		c.lru.Remove(el)
-		delete(c.items, entry.key.String())
+		delete(c.items, entry.key)
 		atomic.AddUint64(&c.invalidations, 1)
 	}
 }
@@ -261,7 +260,7 @@ func (c *ListCache) Purge() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	c.items = make(map[string]*list.Element)
+	c.items = make(map[ListCacheKey]*list.Element)
 	c.lru.Init()
 }
 

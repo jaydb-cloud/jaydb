@@ -2,6 +2,8 @@ package cluster
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
 	"testing"
 	"time"
 
@@ -135,5 +137,40 @@ func TestBinaryCodec_ResponseEmpty(t *testing.T) {
 	}
 	if decoded.Object != nil {
 		t.Errorf("Expected nil Object, got %+v", decoded.Object)
+	}
+}
+
+func TestBinaryCodec_RejectsOversizedFrames(t *testing.T) {
+	// 1. Crafted request claiming a 4 GiB Value length
+	var reqBuf bytes.Buffer
+	reqBuf.Write([]byte{protocolMagic, protocolVer, byte(OpPut)})
+	reqBuf.Write(make([]byte, 8)) // ts
+	reqBuf.Write(make([]byte, 8)) // authLen=0, nsLen=0, keyLen=0, etagLen=0
+	var huge [4]byte
+	binary.BigEndian.PutUint32(huge[:], 0xFFFFFFFF)
+	reqBuf.Write(huge[:])
+	if _, err := readBinaryReq(&reqBuf); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("readBinaryReq 4GiB valLen: got %v, want ErrFrameTooLarge", err)
+	}
+
+	// 2. Crafted request claiming an oversized auth length (16 KiB > maxFrameFieldSize)
+	var authBuf bytes.Buffer
+	authBuf.Write([]byte{protocolMagic, protocolVer, byte(OpGet)})
+	authBuf.Write(make([]byte, 8)) // ts
+	var big16 [2]byte
+	binary.BigEndian.PutUint16(big16[:], 16384)
+	authBuf.Write(big16[:])
+	if _, err := readBinaryReq(&authBuf); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("readBinaryReq oversized authLen: got %v, want ErrFrameTooLarge", err)
+	}
+
+	// 3. Crafted response claiming a 4 GiB Value length
+	var respBuf bytes.Buffer
+	respBuf.Write([]byte{protocolMagic, protocolVer, 0, 1}) // status=0, hasObj=1
+	respBuf.Write(make([]byte, 4))                          // keyLen=0, etagLen=0
+	respBuf.Write(make([]byte, 8))                          // modNano=0
+	respBuf.Write(huge[:])                                  // valLen=4GiB
+	if _, err := readBinaryResp(&respBuf); !errors.Is(err, ErrFrameTooLarge) {
+		t.Fatalf("readBinaryResp 4GiB valLen: got %v, want ErrFrameTooLarge", err)
 	}
 }

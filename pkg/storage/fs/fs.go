@@ -15,6 +15,9 @@ import (
 	"github.com/avivklas/jaydb/pkg/storage"
 )
 
+// ErrInvalidKey is returned when a storage key attempts path traversal or contains forbidden characters.
+var ErrInvalidKey = fmt.Errorf("fs storage: invalid key")
+
 // Driver implements a local filesystem-backed storage driver.
 type Driver struct {
 	mu      sync.RWMutex
@@ -23,15 +26,36 @@ type Driver struct {
 
 // NewDriver initializes a filesystem storage driver at rootDir.
 func NewDriver(rootDir string) (storage.Driver, error) {
-	if err := os.MkdirAll(rootDir, 0755); err != nil {
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return nil, fmt.Errorf("fs storage: failed to resolve root dir: %w", err)
+	}
+	absRoot = filepath.Clean(absRoot)
+	if err := os.MkdirAll(absRoot, 0700); err != nil {
 		return nil, fmt.Errorf("fs storage: failed to create root dir: %w", err)
 	}
-	return &Driver{rootDir: rootDir}, nil
+	return &Driver{rootDir: absRoot}, nil
 }
 
-func (d *Driver) keyToPath(key string) string {
-	cleaned := filepath.Clean(key)
-	return filepath.Join(d.rootDir, cleaned+".data")
+func (d *Driver) keyToPath(key string) (string, error) {
+	if key == "" || strings.ContainsAny(key, "\x00\\") || strings.HasPrefix(key, "/") {
+		return "", ErrInvalidKey
+	}
+	for _, seg := range strings.Split(key, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", ErrInvalidKey
+		}
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(key))
+	if cleaned == "." || cleaned == ".." || filepath.IsAbs(cleaned) || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
+		return "", ErrInvalidKey
+	}
+	full := filepath.Join(d.rootDir, cleaned+".data")
+	rel, err := filepath.Rel(d.rootDir, full)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", ErrInvalidKey
+	}
+	return full, nil
 }
 
 func (d *Driver) generateETag(data []byte, modTime time.Time) string {
@@ -46,7 +70,10 @@ func (d *Driver) Get(ctx context.Context, key string) (*storage.Object, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	filePath := d.keyToPath(key)
+	filePath, err := d.keyToPath(key)
+	if err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -75,7 +102,10 @@ func (d *Driver) Put(ctx context.Context, key string, value []byte, expectedETag
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	filePath := d.keyToPath(key)
+	filePath, err := d.keyToPath(key)
+	if err != nil {
+		return nil, err
+	}
 	info, statErr := os.Stat(filePath)
 	exists := statErr == nil
 
@@ -99,12 +129,12 @@ func (d *Driver) Put(ctx context.Context, key string, value []byte, expectedETag
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(filePath), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(filePath), 0700); err != nil {
 		return nil, fmt.Errorf("fs storage mkdir error: %w", err)
 	}
 
 	tmpPath := fmt.Sprintf("%s.tmp.%d", filePath, time.Now().UnixNano())
-	if err := os.WriteFile(tmpPath, value, 0644); err != nil {
+	if err := os.WriteFile(tmpPath, value, 0600); err != nil {
 		return nil, fmt.Errorf("fs storage write temp file error: %w", err)
 	}
 
@@ -133,7 +163,10 @@ func (d *Driver) Delete(ctx context.Context, key string, expectedETag string) er
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	filePath := d.keyToPath(key)
+	filePath, err := d.keyToPath(key)
+	if err != nil {
+		return err
+	}
 	info, err := os.Stat(filePath)
 	if err != nil {
 		if os.IsNotExist(err) {

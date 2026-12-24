@@ -26,6 +26,7 @@ type Server struct {
 	nodeAddr    string
 	clusterNode *cluster.Node
 	listener    net.Listener
+	httpServer  *fasthttp.Server
 }
 
 // Options configures the server instance.
@@ -67,11 +68,47 @@ func NewServer(opts Options) (*Server, error) {
 	}, nil
 }
 
+func normalizeMethodLabel(method string) string {
+	switch method {
+	case fasthttp.MethodGet, fasthttp.MethodPut, fasthttp.MethodDelete,
+		fasthttp.MethodHead, fasthttp.MethodPost, fasthttp.MethodOptions:
+		return method
+	default:
+		return "OTHER"
+	}
+}
+
+func validateKeyOrPrefix(s string, allowEmpty bool) string {
+	if s == "" {
+		if allowEmpty {
+			return ""
+		}
+		return "key path is required"
+	}
+	if len(s) > 1024 {
+		return "key path too long (max 1024 bytes)"
+	}
+	if strings.ContainsRune(s, '\\') {
+		return "key contains invalid characters"
+	}
+	for _, ch := range s {
+		if ch < 32 || ch == 127 {
+			return "key contains invalid characters"
+		}
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." || seg == "." {
+			return "key contains invalid path segment"
+		}
+	}
+	return ""
+}
+
 // HandleRequest is the main FastHTTP request handler.
 func (s *Server) HandleRequest(ctx *fasthttp.RequestCtx) {
 	start := time.Now()
 	path := string(ctx.Path())
-	method := string(ctx.Method())
+	method := normalizeMethodLabel(string(ctx.Method()))
 
 	// Defer metrics recording
 	defer func() {
@@ -100,23 +137,9 @@ func (s *Server) HandleRequest(ctx *fasthttp.RequestCtx) {
 
 	if strings.HasPrefix(path, "/v1/kv/") {
 		key := strings.TrimPrefix(path, "/v1/kv/")
-		if key == "" {
-			ctx.Error("key path is required", fasthttp.StatusBadRequest)
+		if errMsg := validateKeyOrPrefix(key, false); errMsg != "" {
+			ctx.Error(errMsg, fasthttp.StatusBadRequest)
 			return
-		}
-
-		// Security: Validate key length to prevent abuse
-		if len(key) > 1024 {
-			ctx.Error("key path too long (max 1024 bytes)", fasthttp.StatusBadRequest)
-			return
-		}
-
-		// Security: Validate key contains no control characters
-		for _, ch := range key {
-			if ch < 32 || ch == 127 {
-				ctx.Error("key contains invalid characters", fasthttp.StatusBadRequest)
-				return
-			}
 		}
 
 		// Inter-node forwarding check via TCP cluster mesh
@@ -143,7 +166,15 @@ func (s *Server) HandleRequest(ctx *fasthttp.RequestCtx) {
 	}
 
 	if strings.HasPrefix(path, "/v1/list/") {
+		if string(ctx.Method()) != fasthttp.MethodGet {
+			ctx.Error("method not allowed", fasthttp.StatusMethodNotAllowed)
+			return
+		}
 		prefix := strings.TrimPrefix(path, "/v1/list/")
+		if errMsg := validateKeyOrPrefix(prefix, true); errMsg != "" {
+			ctx.Error(errMsg, fasthttp.StatusBadRequest)
+			return
+		}
 		s.handleList(ctx, prefix)
 		return
 	}
@@ -194,7 +225,7 @@ func (s *Server) forwardGetViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 
 	if err != nil {
 		metrics.RecordDBOperation("get", "error", duration)
-		ctx.Error(fmt.Sprintf("mesh forward error: %v", err), fasthttp.StatusBadGateway)
+		ctx.Error("mesh forward error", fasthttp.StatusBadGateway)
 		return
 	}
 	if resp.Err != "" {
@@ -203,7 +234,7 @@ func (s *Server) forwardGetViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 			ctx.Error("document not found", fasthttp.StatusNotFound)
 			return
 		}
-		ctx.Error(resp.Err, fasthttp.StatusInternalServerError)
+		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
 	if resp.Object == nil {
@@ -252,7 +283,7 @@ func (s *Server) forwardPutViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 
 	if err != nil {
 		metrics.RecordDBOperation("put", "error", duration)
-		ctx.Error(fmt.Sprintf("mesh forward error: %v", err), fasthttp.StatusBadGateway)
+		ctx.Error("mesh forward error", fasthttp.StatusBadGateway)
 		return
 	}
 	if resp.Err != "" {
@@ -261,7 +292,7 @@ func (s *Server) forwardPutViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 			ctx.Error("CAS precondition failed: "+resp.Err, fasthttp.StatusPreconditionFailed)
 			return
 		}
-		ctx.Error(resp.Err, fasthttp.StatusInternalServerError)
+		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
 	if resp.Object == nil {
@@ -298,7 +329,7 @@ func (s *Server) forwardDeleteViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.C
 
 	if err != nil {
 		metrics.RecordDBOperation("delete", "error", duration)
-		ctx.Error(fmt.Sprintf("mesh forward error: %v", err), fasthttp.StatusBadGateway)
+		ctx.Error("mesh forward error", fasthttp.StatusBadGateway)
 		return
 	}
 	if resp.Err != "" {
@@ -311,7 +342,7 @@ func (s *Server) forwardDeleteViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.C
 			ctx.Error("CAS precondition failed", fasthttp.StatusPreconditionFailed)
 			return
 		}
-		ctx.Error(resp.Err, fasthttp.StatusInternalServerError)
+		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
 
@@ -335,7 +366,7 @@ func (s *Server) handleGet(ctx *fasthttp.RequestCtx, key string) {
 			ctx.Error("document not found", fasthttp.StatusNotFound)
 			return
 		}
-		ctx.Error(err.Error(), fasthttp.StatusInternalServerError)
+		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
 
@@ -388,7 +419,7 @@ func (s *Server) handlePut(ctx *fasthttp.RequestCtx, key string) {
 			return
 		}
 		metrics.RecordDBOperation("put", "error", duration)
-		ctx.Error(err.Error(), fasthttp.StatusInternalServerError)
+		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
 
@@ -431,7 +462,7 @@ func (s *Server) handleDelete(ctx *fasthttp.RequestCtx, key string) {
 			return
 		}
 		metrics.RecordDBOperation("delete", "error", duration)
-		ctx.Error(err.Error(), fasthttp.StatusInternalServerError)
+		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
 
@@ -461,7 +492,7 @@ func (s *Server) handleList(ctx *fasthttp.RequestCtx, prefix string) {
 
 	if err != nil {
 		metrics.RecordDBOperation("list", "error", duration)
-		ctx.Error(err.Error(), fasthttp.StatusInternalServerError)
+		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
 
@@ -482,11 +513,22 @@ func (s *Server) ListenAndServe(addr string) error {
 		return err
 	}
 	s.listener = ln
-	return fasthttp.Serve(ln, s.HandleRequest)
+	s.httpServer = &fasthttp.Server{
+		Handler:            s.HandleRequest,
+		ReadTimeout:        15 * time.Second,
+		WriteTimeout:       30 * time.Second,
+		IdleTimeout:        60 * time.Second,
+		MaxRequestBodySize: 10 * 1024 * 1024,
+		Concurrency:        4096,
+	}
+	return s.httpServer.Serve(ln)
 }
 
 // Close gracefully stops the server listener.
 func (s *Server) Close() error {
+	if s.httpServer != nil {
+		return s.httpServer.Shutdown()
+	}
 	if s.listener != nil {
 		return s.listener.Close()
 	}

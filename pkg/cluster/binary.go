@@ -14,11 +14,17 @@ import (
 const (
 	protocolMagic byte = 0x4A // 'J' for JayDB
 	protocolVer   byte = 1
+
+	// Defensive pre-allocation caps on binary mesh frames so an unauthenticated
+	// or malformed peer cannot trigger multi-gigabyte heap allocations.
+	maxFrameFieldSize = 4096      // 4 KiB cap for auth, namespace, key, etag, error
+	maxFrameValueSize = 64 << 20  // 64 MiB cap for document values
 )
 
 var (
-	ErrInvalidMagic = errors.New("jaydb cluster: invalid protocol magic")
-	ErrInvalidVer   = errors.New("jaydb cluster: unsupported protocol version")
+	ErrInvalidMagic  = errors.New("jaydb cluster: invalid protocol magic")
+	ErrInvalidVer    = errors.New("jaydb cluster: unsupported protocol version")
+	ErrFrameTooLarge = errors.New("jaydb cluster: frame field exceeds maximum allowed size")
 
 	binaryBufPool = sync.Pool{
 		New: func() any {
@@ -36,19 +42,19 @@ func writeBinaryReq(w io.Writer, req InterQueryReq) error {
 	etagB := []byte(req.ExpectedETag)
 	valB := req.Value
 
-	if len(authB) > math.MaxUint16 {
+	if len(authB) > maxFrameFieldSize || len(authB) > math.MaxUint16 {
 		return errors.New("jaydb cluster: auth too large")
 	}
-	if len(nsB) > math.MaxUint16 {
+	if len(nsB) > maxFrameFieldSize || len(nsB) > math.MaxUint16 {
 		return errors.New("jaydb cluster: namespace too large")
 	}
-	if len(keyB) > math.MaxUint16 {
+	if len(keyB) > maxFrameFieldSize || len(keyB) > math.MaxUint16 {
 		return errors.New("jaydb cluster: key too large")
 	}
-	if len(etagB) > math.MaxUint16 {
+	if len(etagB) > maxFrameFieldSize || len(etagB) > math.MaxUint16 {
 		return errors.New("jaydb cluster: expected etag too large")
 	}
-	if len(valB) > math.MaxUint32 {
+	if len(valB) > maxFrameValueSize || len(valB) > math.MaxUint32 {
 		return errors.New("jaydb cluster: value too large")
 	}
 
@@ -138,6 +144,9 @@ func readBinaryReq(r io.Reader) (InterQueryReq, error) {
 		return InterQueryReq{}, err
 	}
 	authLen := int(binary.BigEndian.Uint16(lBuf[:]))
+	if authLen > maxFrameFieldSize {
+		return InterQueryReq{}, ErrFrameTooLarge
+	}
 	var authStr string
 	if authLen > 0 {
 		authBytes := make([]byte, authLen)
@@ -152,6 +161,9 @@ func readBinaryReq(r io.Reader) (InterQueryReq, error) {
 		return InterQueryReq{}, err
 	}
 	nsLen := int(binary.BigEndian.Uint16(lBuf[:]))
+	if nsLen > maxFrameFieldSize {
+		return InterQueryReq{}, ErrFrameTooLarge
+	}
 	var nsStr string
 	if nsLen > 0 {
 		nsBytes := make([]byte, nsLen)
@@ -166,6 +178,9 @@ func readBinaryReq(r io.Reader) (InterQueryReq, error) {
 		return InterQueryReq{}, err
 	}
 	keyLen := int(binary.BigEndian.Uint16(lBuf[:]))
+	if keyLen > maxFrameFieldSize {
+		return InterQueryReq{}, ErrFrameTooLarge
+	}
 	var keyStr string
 	if keyLen > 0 {
 		keyBytes := make([]byte, keyLen)
@@ -180,6 +195,9 @@ func readBinaryReq(r io.Reader) (InterQueryReq, error) {
 		return InterQueryReq{}, err
 	}
 	etagLen := int(binary.BigEndian.Uint16(lBuf[:]))
+	if etagLen > maxFrameFieldSize {
+		return InterQueryReq{}, ErrFrameTooLarge
+	}
 	var etagStr string
 	if etagLen > 0 {
 		etagBytes := make([]byte, etagLen)
@@ -194,7 +212,11 @@ func readBinaryReq(r io.Reader) (InterQueryReq, error) {
 	if _, err := io.ReadFull(r, vLenBuf[:]); err != nil {
 		return InterQueryReq{}, err
 	}
-	valLen := int(binary.BigEndian.Uint32(vLenBuf[:]))
+	valLenU32 := binary.BigEndian.Uint32(vLenBuf[:])
+	if uint64(valLenU32) > uint64(maxFrameValueSize) {
+		return InterQueryReq{}, ErrFrameTooLarge
+	}
+	valLen := int(valLenU32)
 	var valBytes []byte
 	if valLen > 0 {
 		valBytes = make([]byte, valLen)
@@ -296,6 +318,9 @@ func readBinaryResp(r io.Reader) (InterQueryResp, error) {
 			return InterQueryResp{}, err
 		}
 		errLen := int(binary.BigEndian.Uint16(lBuf[:]))
+		if errLen > maxFrameFieldSize {
+			return InterQueryResp{}, ErrFrameTooLarge
+		}
 		errBytes := make([]byte, errLen)
 		if _, err := io.ReadFull(r, errBytes); err != nil {
 			return InterQueryResp{}, err
@@ -317,6 +342,9 @@ func readBinaryResp(r io.Reader) (InterQueryResp, error) {
 		return InterQueryResp{}, err
 	}
 	keyLen := int(binary.BigEndian.Uint16(lBuf[:]))
+	if keyLen > maxFrameFieldSize {
+		return InterQueryResp{}, ErrFrameTooLarge
+	}
 	keyBytes := make([]byte, keyLen)
 	if _, err := io.ReadFull(r, keyBytes); err != nil {
 		return InterQueryResp{}, err
@@ -327,6 +355,9 @@ func readBinaryResp(r io.Reader) (InterQueryResp, error) {
 		return InterQueryResp{}, err
 	}
 	etagLen := int(binary.BigEndian.Uint16(lBuf[:]))
+	if etagLen > maxFrameFieldSize {
+		return InterQueryResp{}, ErrFrameTooLarge
+	}
 	etagBytes := make([]byte, etagLen)
 	if _, err := io.ReadFull(r, etagBytes); err != nil {
 		return InterQueryResp{}, err
@@ -344,7 +375,11 @@ func readBinaryResp(r io.Reader) (InterQueryResp, error) {
 	if _, err := io.ReadFull(r, vLenBuf[:]); err != nil {
 		return InterQueryResp{}, err
 	}
-	valLen := int(binary.BigEndian.Uint32(vLenBuf[:]))
+	valLenU32 := binary.BigEndian.Uint32(vLenBuf[:])
+	if uint64(valLenU32) > uint64(maxFrameValueSize) {
+		return InterQueryResp{}, ErrFrameTooLarge
+	}
+	valLen := int(valLenU32)
 	var valBytes []byte
 	if valLen > 0 {
 		valBytes = make([]byte, valLen)
