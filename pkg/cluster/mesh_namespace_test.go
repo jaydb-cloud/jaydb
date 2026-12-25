@@ -50,7 +50,10 @@ func (nilHandler) DeleteRaw(context.Context, string, string) error { return nil 
 func newServeNode(t *testing.T, secret string) *Node {
 	t.Helper()
 	return &Node{
-		cfg: NodeConfig{ClusterSecret: secret},
+		cfg: NodeConfig{
+			ClusterSecret:                    secret,
+			InsecureAllowUnauthenticatedMesh: secret == "",
+		},
 		ctx: context.Background(),
 	}
 }
@@ -128,7 +131,10 @@ func TestServeNeverReturnsEmptyResponse(t *testing.T) {
 // Legacy single-DB callers that send no namespace keep working.
 func TestServeEmptyNamespaceUsesLegacyHandler(t *testing.T) {
 	n := &Node{
-		cfg: NodeConfig{DBHandler: &nsHandler{name: "legacy", objs: map[string][]byte{"k": []byte(`1`)}}},
+		cfg: NodeConfig{
+			DBHandler:                        &nsHandler{name: "legacy", objs: map[string][]byte{"k": []byte(`1`)}},
+			InsecureAllowUnauthenticatedMesh: true,
+		},
 		ctx: context.Background(),
 	}
 	resp := n.serve(InterQueryReq{Op: OpGet, Key: "k"})
@@ -228,12 +234,13 @@ func TestNoSecretSkipsAuth(t *testing.T) {
 // lock. 203.0.113.0/24 is TEST-NET-3: reserved and black-holed.
 func TestDialIsBoundedAndConcurrent(t *testing.T) {
 	node, err := NewNode(NodeConfig{
-		NodeName:    "dial-timeout-test",
-		BindAddr:    "127.0.0.1",
-		BindPort:    0,
-		QuicPort:    0,
-		Ring:        sharding.NewRing(16, 2),
-		DialTimeout: 400 * time.Millisecond,
+		NodeName:      "dial-timeout-test",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		Ring:          sharding.NewRing(16, 2),
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
+		DialTimeout:   400 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("NewNode: %v", err)
@@ -268,11 +275,12 @@ func TestDialIsBoundedAndConcurrent(t *testing.T) {
 // The caller's context must cancel a dial in flight.
 func TestDialHonoursCallerContext(t *testing.T) {
 	node, err := NewNode(NodeConfig{
-		NodeName: "dial-ctx-test",
-		BindAddr: "127.0.0.1",
-		BindPort: 0,
-		QuicPort: 0,
-		Ring:     sharding.NewRing(16, 2),
+		NodeName:      "dial-ctx-test",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		Ring:          sharding.NewRing(16, 2),
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
 		// Long dial timeout so the caller's context is what ends it.
 		DialTimeout: 30 * time.Second,
 	})

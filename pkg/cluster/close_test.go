@@ -14,12 +14,13 @@ func newTestNode(t *testing.T, name string, ring *sharding.Ring) *Node {
 	t.Helper()
 
 	node, err := NewNode(NodeConfig{
-		NodeName:  name,
-		BindAddr:  "127.0.0.1",
-		BindPort:  0,
-		QuicPort:  0,
-		Ring:      ring,
-		DBHandler: &mockHandler{store: nil},
+		NodeName:      name,
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
+		DBHandler:     &mockHandler{store: nil},
 	})
 	if err != nil {
 		t.Fatalf("NewNode(%s): %v", name, err)

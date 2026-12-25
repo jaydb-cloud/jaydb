@@ -37,11 +37,12 @@ func newClusteredDB(t *testing.T) (*database, *reconcileCountingDriver, *shardin
 	drv := &reconcileCountingDriver{Driver: memory.NewDriver()}
 
 	node, err := cluster.NewNode(cluster.NodeConfig{
-		NodeName: fmt.Sprintf("reconcile-%s", t.Name()),
-		BindAddr: "127.0.0.1",
-		BindPort: 0,
-		QuicPort: 0,
-		Ring:     ring,
+		NodeName:      fmt.Sprintf("reconcile-%s", t.Name()),
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
 		// Peers added by these tests are deliberately dead addresses, so the
 		// only thing the production defaults buy here is a multi-second stall
 		// per attempted hop.

@@ -27,8 +27,29 @@ type PeerPoolConfig struct {
 	TLSConfig         *tls.Config // Deprecated: kept for backwards compatibility
 	QUICConfig        any         // Deprecated: kept for backwards compatibility
 	PoolSize          int
+	MaxConns          int // Upper bound on active (idle + in-flight) connections per peer. 0 = max(PoolSize*4, 32).
 	DialTimeout       time.Duration
 	StreamOpenTimeout time.Duration // Deprecated: kept for backwards compatibility
+}
+
+type trackedConn struct {
+	net.Conn
+	releaseOnce sync.Once
+	onRelease   func()
+}
+
+func (tc *trackedConn) release() {
+	tc.releaseOnce.Do(func() {
+		if tc.onRelease != nil {
+			tc.onRelease()
+		}
+	})
+}
+
+func (tc *trackedConn) Close() error {
+	err := tc.Conn.Close()
+	tc.release()
+	return err
 }
 
 // PeerPool manages a pool of persistent, reused TCP connections to a single remote peer.
@@ -36,6 +57,7 @@ type PeerPool struct {
 	cfg        PeerPoolConfig
 	mu         sync.RWMutex
 	conns      chan net.Conn
+	connSem    chan struct{}
 	closed     bool
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -47,6 +69,15 @@ func NewPeerPool(parentCtx context.Context, cfg PeerPoolConfig, parentNode *Node
 	if cfg.PoolSize <= 0 {
 		cfg.PoolSize = DefaultPoolSize
 	}
+	if cfg.MaxConns <= 0 {
+		cfg.MaxConns = cfg.PoolSize * 4
+		if cfg.MaxConns < 32 {
+			cfg.MaxConns = 32
+		}
+	}
+	if cfg.MaxConns < cfg.PoolSize {
+		cfg.MaxConns = cfg.PoolSize
+	}
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = DefaultDialTimeout
 	}
@@ -55,6 +86,7 @@ func NewPeerPool(parentCtx context.Context, cfg PeerPoolConfig, parentNode *Node
 	p := &PeerPool{
 		cfg:        cfg,
 		conns:      make(chan net.Conn, cfg.PoolSize),
+		connSem:    make(chan struct{}, cfg.MaxConns),
 		ctx:        ctx,
 		cancel:     cancel,
 		parentNode: parentNode,
@@ -73,21 +105,33 @@ func (p *PeerPool) dialPeer(ctx context.Context) (net.Conn, error) {
 		Timeout:   p.cfg.DialTimeout,
 		KeepAlive: 15 * time.Second,
 	}
+	var (
+		conn net.Conn
+		err  error
+	)
 	if p.cfg.TLSConfig != nil {
 		tlsDialer := &tls.Dialer{
 			NetDialer: dialer,
 			Config:    p.cfg.TLSConfig,
 		}
-		return tlsDialer.DialContext(ctx, "tcp", p.cfg.TargetAddr)
+		conn, err = tlsDialer.DialContext(ctx, "tcp", p.cfg.TargetAddr)
+	} else {
+		conn, err = dialer.DialContext(ctx, "tcp", p.cfg.TargetAddr)
+		if err == nil {
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetNoDelay(true)
+			}
+		}
 	}
-	conn, err := dialer.DialContext(ctx, "tcp", p.cfg.TargetAddr)
 	if err != nil {
 		return nil, err
 	}
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-	}
-	return conn, nil
+	return &trackedConn{
+		Conn: conn,
+		onRelease: func() {
+			<-p.connSem
+		},
+	}, nil
 }
 
 // EnsureConnected warms up the pool with active, pre-opened TCP connections.
@@ -120,8 +164,15 @@ func (p *PeerPool) EnsureConnected(ctx context.Context) error {
 			return nil
 		}
 
+		select {
+		case p.connSem <- struct{}{}:
+		default:
+			return nil
+		}
+
 		conn, err := p.dialPeer(ctx)
 		if err != nil {
+			<-p.connSem
 			return err
 		}
 
@@ -144,7 +195,7 @@ func (p *PeerPool) EnsureConnected(ctx context.Context) error {
 	return nil
 }
 
-// GetConn retrieves an idle TCP connection from the pool, or dials a new one if none are available.
+// GetConn retrieves an idle TCP connection from the pool, or dials a bounded new one if none are available.
 func (p *PeerPool) GetConn(ctx context.Context) (net.Conn, error) {
 	p.mu.RLock()
 	if p.closed {
@@ -153,18 +204,28 @@ func (p *PeerPool) GetConn(ctx context.Context) (net.Conn, error) {
 	}
 	p.mu.RUnlock()
 
-	for {
-		select {
-		case conn := <-p.conns:
-			return conn, nil
-		default:
-			// No idle connection available; dial a fresh one
-			conn, err := p.dialPeer(ctx)
-			if err != nil {
-				return nil, fmt.Errorf("dial peer %s: %w", p.cfg.TargetAddr, err)
-			}
-			return conn, nil
+	// Fast path: reuse an idle connection immediately.
+	select {
+	case conn := <-p.conns:
+		return conn, nil
+	default:
+	}
+
+	// Acquire an active connection slot, or grab an idle connection as soon as one frees up.
+	select {
+	case conn := <-p.conns:
+		return conn, nil
+	case p.connSem <- struct{}{}:
+		conn, err := p.dialPeer(ctx)
+		if err != nil {
+			<-p.connSem
+			return nil, fmt.Errorf("dial peer %s: %w", p.cfg.TargetAddr, err)
 		}
+		return conn, nil
+	case <-p.ctx.Done():
+		return nil, ErrPeerPoolClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
@@ -186,7 +247,7 @@ func (p *PeerPool) PutConn(conn net.Conn) {
 	select {
 	case p.conns <- conn:
 	default:
-		// Pool is full; close excess connection
+		// Pool is full; close excess connection (releases connSem slot)
 		_ = conn.Close()
 	}
 }

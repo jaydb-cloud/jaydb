@@ -45,9 +45,10 @@ func newDenyingDriver(t *testing.T) storage.Driver {
 	t.Helper()
 
 	drv, err := NewDriver(Config{
-		Endpoint:   "http://s3.local",
-		Bucket:     "testbucket",
-		HTTPClient: &http.Client{Transport: denyingTransport{}},
+		Endpoint:              "http://s3.local",
+		Bucket:                "testbucket",
+		HTTPClient:            &http.Client{Transport: denyingTransport{}},
+		AllowDummyCredentials: true,
 	})
 	if err != nil {
 		t.Fatalf("failed to create s3 driver: %v", err)

@@ -27,17 +27,21 @@ const defaultMaxObjectSize int64 = 100 << 20 // 100 MiB
 
 // Config defines connection details for an S3 / S3-compatible bucket endpoint.
 type Config struct {
-	Endpoint            string // e.g. "https://s3.amazonaws.com" or "http://localhost:9000"
-	Bucket              string
-	Region              string
-	AccessKey           string
-	SecretKey           string
-	SessionToken        string
-	Prefix              string
-	HTTPClient          *http.Client
-	ExpectedBucketOwner string // Optional AWS account ID expected to own Bucket
-	MaxObjectSize       int64  // Optional cap on GetObject body size (defaults to 100 MiB)
+	Endpoint              string // e.g. "https://s3.amazonaws.com" or "http://localhost:9000"
+	Bucket                string
+	Region                string
+	AccessKey             string
+	SecretKey             string
+	SessionToken          string
+	Prefix                string
+	HTTPClient            *http.Client
+	ExpectedBucketOwner   string // Optional AWS account ID expected to own Bucket
+	MaxObjectSize         int64  // Optional cap on GetObject body size (defaults to 100 MiB)
+	AllowDummyCredentials bool   // Inject static dummy credentials when Endpoint is set without keys (local emulators only)
 }
+
+// ErrInvalidKey is returned when a storage key contains forbidden path segments or control characters.
+var ErrInvalidKey = errors.New("s3 storage: invalid key")
 
 // Driver implements storage.Driver using official AWS SDK v2 for S3 with SigV4 and IAM role support.
 type Driver struct {
@@ -77,7 +81,7 @@ func NewDriver(cfg Config) (storage.Driver, error) {
 
 	if cfg.AccessKey != "" && cfg.SecretKey != "" {
 		opts = append(opts, config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(cfg.AccessKey, cfg.SecretKey, sessionToken)))
-	} else if cfg.Endpoint != "" {
+	} else if cfg.AllowDummyCredentials && cfg.Endpoint != "" {
 		opts = append(opts, config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("dummy-key", "dummy-secret", "")))
 	}
 
@@ -113,17 +117,50 @@ func NewDriver(cfg Config) (storage.Driver, error) {
 	}, nil
 }
 
-func (d *Driver) resolveKey(key string) string {
+func validateS3Key(key string, allowEmpty bool) error {
+	if key == "" {
+		if allowEmpty {
+			return nil
+		}
+		return ErrInvalidKey
+	}
+	if strings.ContainsAny(key, "\x00\\") {
+		return ErrInvalidKey
+	}
+	for _, r := range key {
+		if r < 0x20 || r == 0x7f {
+			return ErrInvalidKey
+		}
+	}
+	clean := strings.TrimPrefix(key, "/")
+	for _, seg := range strings.Split(clean, "/") {
+		if seg == "." || seg == ".." {
+			return ErrInvalidKey
+		}
+	}
+	return nil
+}
+
+func (d *Driver) resolveKey(key string) (string, error) {
+	if err := validateS3Key(key, true); err != nil {
+		return "", err
+	}
 	cleanKey := strings.TrimPrefix(key, "/")
 	if d.prefix == "" {
-		return cleanKey
+		return cleanKey, nil
 	}
-	return d.prefix + "/" + cleanKey
+	return d.prefix + "/" + cleanKey, nil
 }
 
 func (d *Driver) Get(ctx context.Context, key string) (*storage.Object, error) {
 	defer trace.StartRegion(ctx, "s3.get").End()
-	s3Key := d.resolveKey(key)
+	if err := validateS3Key(key, false); err != nil {
+		return nil, err
+	}
+	s3Key, err := d.resolveKey(key)
+	if err != nil {
+		return nil, err
+	}
 	out, err := d.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket:              aws.String(d.bucket),
 		Key:                 aws.String(s3Key),
@@ -174,7 +211,13 @@ func (d *Driver) Get(ctx context.Context, key string) (*storage.Object, error) {
 
 func (d *Driver) Put(ctx context.Context, key string, value []byte, expectedETag string) (*storage.Object, error) {
 	defer trace.StartRegion(ctx, "s3.put").End()
-	s3Key := d.resolveKey(key)
+	if err := validateS3Key(key, false); err != nil {
+		return nil, err
+	}
+	s3Key, err := d.resolveKey(key)
+	if err != nil {
+		return nil, err
+	}
 	input := &s3.PutObjectInput{
 		Bucket:              aws.String(d.bucket),
 		Key:                 aws.String(s3Key),
@@ -243,7 +286,13 @@ func (d *Driver) Put(ctx context.Context, key string, value []byte, expectedETag
 
 func (d *Driver) Delete(ctx context.Context, key string, expectedETag string) error {
 	defer trace.StartRegion(ctx, "s3.delete").End()
-	s3Key := d.resolveKey(key)
+	if err := validateS3Key(key, false); err != nil {
+		return err
+	}
+	s3Key, err := d.resolveKey(key)
+	if err != nil {
+		return err
+	}
 	input := &s3.DeleteObjectInput{
 		Bucket:              aws.String(d.bucket),
 		Key:                 aws.String(s3Key),
@@ -253,7 +302,7 @@ func (d *Driver) Delete(ctx context.Context, key string, expectedETag string) er
 		cleanETag := strings.Trim(expectedETag, `"`)
 		input.IfMatch = aws.String(fmt.Sprintf(`"%s"`, cleanETag))
 	}
-	_, err := d.client.DeleteObject(ctx, input)
+	_, err = d.client.DeleteObject(ctx, input)
 	if err != nil {
 		var noKey *types.NoSuchKey
 		var notFound *types.NotFound
@@ -282,7 +331,10 @@ func (d *Driver) Delete(ctx context.Context, key string, expectedETag string) er
 
 func (d *Driver) List(ctx context.Context, prefix string, opts storage.ListOptions) ([]*storage.KeyMeta, string, error) {
 	defer trace.StartRegion(ctx, "s3.list").End()
-	s3Prefix := d.resolveKey(prefix)
+	s3Prefix, err := d.resolveKey(prefix)
+	if err != nil {
+		return nil, "", err
+	}
 	input := &s3.ListObjectsV2Input{
 		Bucket:              aws.String(d.bucket),
 		Prefix:              aws.String(s3Prefix),

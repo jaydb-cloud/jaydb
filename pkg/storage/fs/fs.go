@@ -37,16 +37,37 @@ func NewDriver(rootDir string) (storage.Driver, error) {
 	return &Driver{rootDir: absRoot}, nil
 }
 
+// escapeSegment avoids collision between a file key "foo" (stored as "foo.data")
+// and a directory segment "foo.data" (e.g. key "foo.data/bar"). Any directory
+// segment ending in ".data" or ".dir" is suffixed with ".dir" reversibly.
+func escapeDirSegment(seg string) string {
+	if strings.HasSuffix(seg, ".data") || strings.HasSuffix(seg, ".dir") {
+		return seg + ".dir"
+	}
+	return seg
+}
+
+func unescapeDirSegment(seg string) string {
+	if strings.HasSuffix(seg, ".data.dir") || strings.HasSuffix(seg, ".dir.dir") {
+		return strings.TrimSuffix(seg, ".dir")
+	}
+	return seg
+}
+
 func (d *Driver) keyToPath(key string) (string, error) {
 	if key == "" || strings.ContainsAny(key, "\x00\\") || strings.HasPrefix(key, "/") {
 		return "", ErrInvalidKey
 	}
-	for _, seg := range strings.Split(key, "/") {
+	segs := strings.Split(key, "/")
+	for i, seg := range segs {
 		if seg == "" || seg == "." || seg == ".." {
 			return "", ErrInvalidKey
 		}
+		if i < len(segs)-1 {
+			segs[i] = escapeDirSegment(seg)
+		}
 	}
-	cleaned := filepath.Clean(filepath.FromSlash(key))
+	cleaned := filepath.Clean(filepath.FromSlash(strings.Join(segs, "/")))
 	if cleaned == "." || cleaned == ".." || filepath.IsAbs(cleaned) || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
 		return "", ErrInvalidKey
 	}
@@ -56,6 +77,15 @@ func (d *Driver) keyToPath(key string) (string, error) {
 		return "", ErrInvalidKey
 	}
 	return full, nil
+}
+
+func (d *Driver) pathToKey(rel string) string {
+	slash := filepath.ToSlash(strings.TrimSuffix(rel, ".data"))
+	segs := strings.Split(slash, "/")
+	for i := 0; i < len(segs)-1; i++ {
+		segs[i] = unescapeDirSegment(segs[i])
+	}
+	return strings.Join(segs, "/")
 }
 
 func (d *Driver) generateETag(data []byte, modTime time.Time) string {
@@ -198,7 +228,12 @@ func (d *Driver) List(ctx context.Context, prefix string, opts storage.ListOptio
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	var results []*storage.KeyMeta
+	type candidate struct {
+		key  string
+		path string
+		info os.FileInfo
+	}
+	var candidates []candidate
 
 	err := filepath.Walk(d.rootDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
@@ -213,25 +248,15 @@ func (d *Driver) List(ctx context.Context, prefix string, opts storage.ListOptio
 			return nil
 		}
 
-		key := strings.TrimSuffix(rel, ".data")
-		key = filepath.ToSlash(key)
-
+		key := d.pathToKey(rel)
 		if strings.HasPrefix(key, prefix) {
 			if opts.Cursor != "" && key <= opts.Cursor {
 				return nil
 			}
-
-			data, readErr := os.ReadFile(path)
-			if readErr != nil {
-				return nil
-			}
-			etag := d.generateETag(data, info.ModTime())
-
-			results = append(results, &storage.KeyMeta{
-				Key:     key,
-				Size:    info.Size(),
-				ETag:    etag,
-				ModTime: info.ModTime(),
+			candidates = append(candidates, candidate{
+				key:  key,
+				path: path,
+				info: info,
 			})
 		}
 		return nil
@@ -241,14 +266,31 @@ func (d *Driver) List(ctx context.Context, prefix string, opts storage.ListOptio
 		return nil, "", fmt.Errorf("fs storage walk error: %w", err)
 	}
 
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Key < results[j].Key
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].key < candidates[j].key
 	})
 
 	var nextCursor string
-	if opts.Limit > 0 && len(results) > opts.Limit {
-		nextCursor = results[opts.Limit-1].Key
-		results = results[:opts.Limit]
+	if opts.Limit > 0 && len(candidates) > opts.Limit {
+		nextCursor = candidates[opts.Limit-1].key
+		candidates = candidates[:opts.Limit]
+	}
+
+	results := make([]*storage.KeyMeta, 0, len(candidates))
+	for _, c := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		data, readErr := os.ReadFile(c.path)
+		if readErr != nil {
+			continue
+		}
+		results = append(results, &storage.KeyMeta{
+			Key:     c.key,
+			Size:    c.info.Size(),
+			ETag:    d.generateETag(data, c.info.ModTime()),
+			ModTime: c.info.ModTime(),
+		})
 	}
 
 	return results, nextCursor, nil

@@ -85,9 +85,10 @@ func TestS3Driver_CAS_Mock(t *testing.T) {
 
 	ctx := context.Background()
 	driver, err := NewDriver(Config{
-		Endpoint:   "http://s3.local",
-		Bucket:     "testbucket",
-		HTTPClient: client,
+		Endpoint:              "http://s3.local",
+		Bucket:                "testbucket",
+		HTTPClient:            client,
+		AllowDummyCredentials: true,
 	})
 	if err != nil {
 		t.Fatalf("failed to create s3 driver: %v", err)

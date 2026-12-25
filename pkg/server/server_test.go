@@ -178,14 +178,15 @@ func TestServer_ForwardsViaTCPMesh(t *testing.T) {
 	defer db1.Close()
 
 	node1, err := cluster.NewNode(cluster.NodeConfig{
-		NodeName:    "node-1",
-		BindAddr:    "127.0.0.1",
-		BindPort:    0,
-		MeshPort:    0,
-		Ring:        ring,
-		DBHandler:   db1,
-		PoolSize:    8,
-		DialTimeout: 2 * time.Second,
+		NodeName:      "node-1",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		MeshPort:      0,
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
+		DBHandler:     db1,
+		PoolSize:      8,
+		DialTimeout:   2 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("node1 error: %v", err)
@@ -205,15 +206,16 @@ func TestServer_ForwardsViaTCPMesh(t *testing.T) {
 	defer db2.Close()
 
 	node2, err := cluster.NewNode(cluster.NodeConfig{
-		NodeName:    "node-2",
-		BindAddr:    "127.0.0.1",
-		BindPort:    0,
-		MeshPort:    0,
-		JoinAddrs:   []string{node1.GossipAddr()},
-		Ring:        ring,
-		DBHandler:   db2,
-		PoolSize:    8,
-		DialTimeout: 2 * time.Second,
+		NodeName:      "node-2",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		MeshPort:      0,
+		JoinAddrs:     []string{node1.GossipAddr()},
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
+		DBHandler:     db2,
+		PoolSize:      8,
+		DialTimeout:   2 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("node2 error: %v", err)
