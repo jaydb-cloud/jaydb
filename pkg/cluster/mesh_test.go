@@ -40,13 +40,14 @@ func TestMemberlistAndQuicMesh(t *testing.T) {
 
 	// Node 1. Port 0 = OS-assigned, so parallel test packages cannot collide.
 	cfg1 := NodeConfig{
-		NodeName:  "node-1",
-		BindAddr:  "127.0.0.1",
-		BindPort:  0,
-		QuicPort:  0,
-		Ring:      ring,
-		DBHandler: h,
-		PoolSize:  2,
+		NodeName:      "node-1",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
+		DBHandler:     h,
+		PoolSize:      2,
 	}
 	node1, err := NewNode(cfg1)
 	if err != nil {
@@ -57,14 +58,15 @@ func TestMemberlistAndQuicMesh(t *testing.T) {
 	// Node 2 (Joins Node 1). node1's gossip port is only known once it is bound,
 	// so the join address has to be read back from the node itself.
 	cfg2 := NodeConfig{
-		NodeName:  "node-2",
-		BindAddr:  "127.0.0.1",
-		BindPort:  0,
-		QuicPort:  0,
-		JoinAddrs: []string{node1.GossipAddr()},
-		Ring:      ring,
-		DBHandler: h,
-		PoolSize:  2,
+		NodeName:      "node-2",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		JoinAddrs:     []string{node1.GossipAddr()},
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
+		DBHandler:     h,
+		PoolSize:      2,
 	}
 	node2, err := NewNode(cfg2)
 	if err != nil {
@@ -125,12 +127,13 @@ func TestMemberlistAndQuicMesh(t *testing.T) {
 func TestMeshPoolLifecycleOnNodeDeparture(t *testing.T) {
 	ring := sharding.NewRing(1, 2)
 	node1, err := NewNode(NodeConfig{
-		NodeName: "leave-node-1",
-		BindAddr: "127.0.0.1",
-		BindPort: 0,
-		QuicPort: 0,
-		Ring:     ring,
-		PoolSize: 2,
+		NodeName:      "leave-node-1",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
+		PoolSize:      2,
 	})
 	if err != nil {
 		t.Fatalf("create node1: %v", err)
@@ -138,13 +141,14 @@ func TestMeshPoolLifecycleOnNodeDeparture(t *testing.T) {
 	defer node1.Close()
 
 	node2, err := NewNode(NodeConfig{
-		NodeName:  "leave-node-2",
-		BindAddr:  "127.0.0.1",
-		BindPort:  0,
-		QuicPort:  0,
-		JoinAddrs: []string{node1.GossipAddr()},
-		Ring:      ring,
-		PoolSize:  2,
+		NodeName:      "leave-node-2",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		JoinAddrs:     []string{node1.GossipAddr()},
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
+		PoolSize:      2,
 	})
 	if err != nil {
 		t.Fatalf("create node2: %v", err)

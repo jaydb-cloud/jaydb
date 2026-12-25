@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -24,6 +25,9 @@ type Server struct {
 	db          db.DB
 	ring        *sharding.Ring
 	nodeAddr    string
+	namespace   string
+	authToken   string
+	middleware  func(fasthttp.RequestHandler) fasthttp.RequestHandler
 	clusterNode *cluster.Node
 	listener    net.Listener
 	httpServer  *fasthttp.Server
@@ -35,6 +39,9 @@ type Options struct {
 	Ring        *sharding.Ring // Partition ring for cluster key distribution.
 	NodeAddr    string         // Address of this node (defaults to ClusterNode.SelfMeshAddr()).
 	ClusterNode *cluster.Node  // Cluster mesh node for inter-node query forwarding.
+	Namespace   string         // Optional namespace for inter-query mesh routing (defaults to DB.Namespace() if implemented).
+	AuthToken   string         // Optional bearer token required on all endpoints except /v1/health.
+	Middleware  func(fasthttp.RequestHandler) fasthttp.RequestHandler
 }
 
 // NewServer initializes a new FastHTTP server wrapping the embedded DB.
@@ -60,10 +67,20 @@ func NewServer(opts Options) (*Server, error) {
 		nodeAddr = clusterNode.SelfMeshAddr()
 	}
 
+	namespace := opts.Namespace
+	if namespace == "" {
+		if nsp, ok := opts.DB.(interface{ Namespace() string }); ok {
+			namespace = nsp.Namespace()
+		}
+	}
+
 	return &Server{
 		db:          opts.DB,
 		ring:        ring,
 		nodeAddr:    nodeAddr,
+		namespace:   namespace,
+		authToken:   opts.AuthToken,
+		middleware:  opts.Middleware,
 		clusterNode: clusterNode,
 	}, nil
 }
@@ -106,9 +123,19 @@ func validateKeyOrPrefix(s string, allowEmpty bool) string {
 
 // HandleRequest is the main FastHTTP request handler.
 func (s *Server) HandleRequest(ctx *fasthttp.RequestCtx) {
+	if s.middleware != nil {
+		s.middleware(s.handleRequestInner)(ctx)
+		return
+	}
+	s.handleRequestInner(ctx)
+}
+
+func (s *Server) handleRequestInner(ctx *fasthttp.RequestCtx) {
 	start := time.Now()
 	path := string(ctx.Path())
 	method := normalizeMethodLabel(string(ctx.Method()))
+
+	ctx.Response.Header.Set("X-Content-Type-Options", "nosniff")
 
 	// Defer metrics recording
 	defer func() {
@@ -121,17 +148,28 @@ func (s *Server) HandleRequest(ctx *fasthttp.RequestCtx) {
 		metrics.RecordHTTPRequest(method, pathPrefix, status, duration, reqSize, respSize)
 	}()
 
-	// Prometheus metrics endpoint
-	if path == "/metrics" {
-		promHandler := fasthttpadaptor.NewFastHTTPHandler(promhttp.Handler())
-		promHandler(ctx)
-		return
-	}
-
 	if path == "/v1/health" {
 		ctx.SetStatusCode(fasthttp.StatusOK)
 		ctx.SetContentType("application/json")
 		_, _ = ctx.WriteString(`{"status":"ok"}`)
+		return
+	}
+
+	if s.authToken != "" {
+		authHdr := string(ctx.Request.Header.Peek("Authorization"))
+		const bearer = "Bearer "
+		if !strings.HasPrefix(authHdr, bearer) ||
+			subtle.ConstantTimeCompare([]byte(authHdr[len(bearer):]), []byte(s.authToken)) != 1 {
+			ctx.Response.Header.Set("WWW-Authenticate", "Bearer")
+			ctx.Error("unauthorized", fasthttp.StatusUnauthorized)
+			return
+		}
+	}
+
+	// Prometheus metrics endpoint
+	if path == "/metrics" {
+		promHandler := fasthttpadaptor.NewFastHTTPHandler(promhttp.Handler())
+		promHandler(ctx)
 		return
 	}
 
@@ -218,8 +256,9 @@ func (s *Server) forwardViaMesh(ctx *fasthttp.RequestCtx, targetNode string, key
 func (s *Server) forwardGetViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Context, targetNode, key string) {
 	start := time.Now()
 	resp, err := s.clusterNode.ExecuteInterQuery(reqCtx, targetNode, cluster.InterQueryReq{
-		Op:  cluster.OpGet,
-		Key: key,
+		Namespace: s.namespace,
+		Op:        cluster.OpGet,
+		Key:       key,
 	})
 	duration := time.Since(start).Seconds()
 
@@ -274,6 +313,7 @@ func (s *Server) forwardPutViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 
 	start := time.Now()
 	resp, err := s.clusterNode.ExecuteInterQuery(reqCtx, targetNode, cluster.InterQueryReq{
+		Namespace:    s.namespace,
 		Op:           cluster.OpPut,
 		Key:          key,
 		Value:        body,
@@ -321,6 +361,7 @@ func (s *Server) forwardDeleteViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.C
 
 	start := time.Now()
 	resp, err := s.clusterNode.ExecuteInterQuery(reqCtx, targetNode, cluster.InterQueryReq{
+		Namespace:    s.namespace,
 		Op:           cluster.OpDelete,
 		Key:          key,
 		ExpectedETag: ifMatch,

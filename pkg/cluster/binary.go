@@ -240,6 +240,12 @@ func readBinaryReq(r io.Reader) (InterQueryReq, error) {
 func writeBinaryResp(w io.Writer, resp InterQueryResp) error {
 	if resp.Err != "" {
 		errB := []byte(resp.Err)
+		if len(errB) > maxFrameFieldSize {
+			errB = errB[:maxFrameFieldSize]
+		}
+		if len(errB) > math.MaxUint16 {
+			errB = errB[:math.MaxUint16]
+		}
 		buf := make([]byte, 3+2+len(errB))
 		buf[0] = protocolMagic
 		buf[1] = protocolVer
@@ -260,9 +266,25 @@ func writeBinaryResp(w io.Writer, resp InterQueryResp) error {
 	keyB := []byte(obj.Key)
 	etagB := []byte(obj.ETag)
 	valB := obj.Value
+	if len(keyB) > maxFrameFieldSize || len(keyB) > math.MaxUint16 {
+		return ErrFrameTooLarge
+	}
+	if len(etagB) > maxFrameFieldSize || len(etagB) > math.MaxUint16 {
+		return ErrFrameTooLarge
+	}
+	if len(valB) > maxFrameValueSize || len(valB) > math.MaxUint32 {
+		return ErrFrameTooLarge
+	}
 	modNano := obj.ModTime.UnixNano()
 
-	totalLen := 3 + 1 + 2 + len(keyB) + 2 + len(etagB) + 8 + 4 + len(valB)
+	totalLen := 0
+	for _, n := range []int{3, 1, 2, len(keyB), 2, len(etagB), 8, 4, len(valB)} {
+		if n < 0 || totalLen > math.MaxInt-n {
+			return ErrFrameTooLarge
+		}
+		totalLen += n
+	}
+
 	var buf []byte
 	var poolBuf *[]byte
 	if totalLen <= 65536 {
@@ -327,6 +349,9 @@ func readBinaryResp(r io.Reader) (InterQueryResp, error) {
 		}
 		return InterQueryResp{Err: string(errBytes)}, nil
 	}
+	if status != 0 {
+		return InterQueryResp{}, errors.New("jaydb cluster: invalid response status")
+	}
 
 	var hasObjBuf [1]byte
 	if _, err := io.ReadFull(r, hasObjBuf[:]); err != nil {
@@ -334,6 +359,9 @@ func readBinaryResp(r io.Reader) (InterQueryResp, error) {
 	}
 	if hasObjBuf[0] == 0 {
 		return InterQueryResp{}, nil
+	}
+	if hasObjBuf[0] != 1 {
+		return InterQueryResp{}, errors.New("jaydb cluster: invalid response object flag")
 	}
 
 	var lBuf [2]byte

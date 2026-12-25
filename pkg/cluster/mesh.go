@@ -33,6 +33,7 @@ const (
 	OpGet OpType = iota + 1
 	OpPut
 	OpDelete
+	OpInvalidate
 )
 
 const (
@@ -41,9 +42,10 @@ const (
 )
 
 var (
-	ErrUnauthenticated    = errors.New("jaydb cluster: unauthenticated inter-query request")
-	ErrNoHandler          = errors.New("jaydb cluster: no DB handler registered for namespace")
-	ErrIncompleteResponse = errors.New("jaydb cluster: response contained neither an object nor an error")
+	ErrUnauthenticated      = errors.New("jaydb cluster: unauthenticated inter-query request")
+	ErrMissingClusterSecret = errors.New("jaydb cluster: ClusterSecret is required unless InsecureAllowUnauthenticatedMesh is true")
+	ErrNoHandler            = errors.New("jaydb cluster: no DB handler registered for namespace")
+	ErrIncompleteResponse   = errors.New("jaydb cluster: response contained neither an object nor an error")
 	// authSkew bounds clock difference between cluster nodes when verifying HMAC
 	// timestamps, and prevents replaying captured requests indefinitely.
 	authSkew = 30 * time.Second
@@ -55,6 +57,13 @@ type Handler interface {
 	GetRaw(ctx context.Context, key string) (*storage.Object, error)
 	PutRaw(ctx context.Context, key string, value []byte, expectedETag string) (*storage.Object, error)
 	DeleteRaw(ctx context.Context, key string, expectedETag string) error
+}
+
+// InvalidationHandler is an optional interface implemented by Handlers that want
+// to receive cross-node cache invalidation notifications (e.g. ListCache and
+// control-plane key invalidation).
+type InvalidationHandler interface {
+	InvalidateKey(key string)
 }
 
 // InterQueryReq is sent over the mesh connection to request an operation on the key owner node.
@@ -108,8 +117,14 @@ type NodeConfig struct {
 	// Node.RegisterHandler instead.
 	DBHandler Handler
 
-	// ClusterSecret authenticates inter-query requests.
+	// ClusterSecret authenticates inter-query requests, derives mutual TLS 1.3
+	// certificates, and encrypts memberlist gossip. Required unless
+	// InsecureAllowUnauthenticatedMesh is explicitly set to true.
 	ClusterSecret string
+
+	// InsecureAllowUnauthenticatedMesh opts in to plaintext, unauthenticated
+	// cluster mesh and gossip when ClusterSecret is empty (local tests only).
+	InsecureAllowUnauthenticatedMesh bool
 
 	// DialTimeout bounds establishing a TCP connection to a peer. Default defaultDialTimeout.
 	DialTimeout time.Duration
@@ -127,7 +142,9 @@ const (
 	defaultStreamOpenTimeout = 100 * time.Millisecond
 	defaultRequestTimeout    = 10 * time.Second
 	defaultIdleReadTimeout   = 60 * time.Second
+	defaultHandshakeTimeout  = 5 * time.Second
 	maxInboundMeshConns      = 1024
+	maxPendingHandshakes     = 256
 )
 
 func (c NodeConfig) dialTimeout() time.Duration {
@@ -153,16 +170,18 @@ func (c NodeConfig) requestTimeout() time.Duration {
 
 // Node manages memberlist cluster membership and high-performance TCP inter-query mesh.
 type Node struct {
-	cfg       NodeConfig
-	mlist     *memberlist.Memberlist
-	meshLn    net.Listener
-	ring      *sharding.Ring
-	meshPool  *MeshPool
-	connSem   chan struct{}
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	closeOnce sync.Once
+	cfg          NodeConfig
+	mlist        *memberlist.Memberlist
+	meshLn       net.Listener
+	serverTLS    *tls.Config
+	ring         *sharding.Ring
+	meshPool     *MeshPool
+	connSem      chan struct{}
+	handshakeSem chan struct{}
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	closeOnce    sync.Once
 
 	bindPort int
 	meshPort int
@@ -320,7 +339,11 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	}
 
 	var serverTLS, clientTLS *tls.Config
-	if cfg.ClusterSecret != "" {
+	if cfg.ClusterSecret == "" {
+		if !cfg.InsecureAllowUnauthenticatedMesh {
+			return nil, ErrMissingClusterSecret
+		}
+	} else {
 		var err error
 		serverTLS, clientTLS, err = deriveClusterTLS(cfg.ClusterSecret)
 		if err != nil {
@@ -330,30 +353,29 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{
-		cfg:      cfg,
-		ring:     cfg.Ring,
-		connSem:  make(chan struct{}, maxInboundMeshConns),
-		ctx:      ctx,
-		cancel:   cancel,
-		handlers: make(map[string]Handler),
+		cfg:          cfg,
+		serverTLS:    serverTLS,
+		ring:         cfg.Ring,
+		connSem:      make(chan struct{}, maxInboundMeshConns),
+		handshakeSem: make(chan struct{}, maxPendingHandshakes),
+		ctx:          ctx,
+		cancel:       cancel,
+		handlers:     make(map[string]Handler),
 	}
 
-	// 1. Setup TCP Mesh Listener (wrapped in mTLS 1.3 when ClusterSecret is set)
+	// 1. Setup TCP Mesh Listener (TLS 1.3 handshake runs per-conn with a short
+	// deadline before acquiring connSem, preventing Slowloris slot exhaustion).
 	meshAddr := fmt.Sprintf("%s:%d", cfg.BindAddr, meshPort)
 	rawLn, err := net.Listen("tcp", meshAddr)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("mesh tcp listen error on %s: %w", meshAddr, err)
 	}
-	var meshLn net.Listener = rawLn
-	if serverTLS != nil {
-		meshLn = tls.NewListener(rawLn, serverTLS)
-	}
-	n.meshLn = meshLn
+	n.meshLn = rawLn
 
 	n.meshPort, err = portFromAddr(rawLn.Addr())
 	if err != nil {
-		_ = meshLn.Close()
+		_ = rawLn.Close()
 		cancel()
 		return nil, fmt.Errorf("mesh tcp listen: resolve bound port: %w", err)
 	}
@@ -385,7 +407,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 
 	mlist, err := memberlist.Create(mlConfig)
 	if err != nil {
-		_ = meshLn.Close()
+		_ = rawLn.Close()
 		n.meshPool.Close()
 		cancel()
 		return nil, fmt.Errorf("memberlist create error: %w", err)
@@ -462,6 +484,17 @@ func (n *Node) acceptLoop() {
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
 		}
+		if n.serverTLS != nil {
+			select {
+			case n.handshakeSem <- struct{}{}:
+			default:
+				_ = conn.Close()
+				continue
+			}
+			n.wg.Add(1)
+			go n.handshakeAndServe(conn)
+			continue
+		}
 		select {
 		case n.connSem <- struct{}{}:
 		default:
@@ -471,6 +504,29 @@ func (n *Node) acceptLoop() {
 		n.wg.Add(1)
 		go n.handleConn(conn)
 	}
+}
+
+func (n *Node) handshakeAndServe(rawConn net.Conn) {
+	tlsConn := tls.Server(rawConn, n.serverTLS)
+	hsCtx, cancel := context.WithTimeout(n.ctx, defaultHandshakeTimeout)
+	err := tlsConn.HandshakeContext(hsCtx)
+	cancel()
+	<-n.handshakeSem
+
+	if err != nil {
+		_ = tlsConn.Close()
+		n.wg.Done()
+		return
+	}
+
+	select {
+	case n.connSem <- struct{}{}:
+	default:
+		_ = tlsConn.Close()
+		n.wg.Done()
+		return
+	}
+	n.handleConn(tlsConn)
 }
 
 func (n *Node) handleConn(conn net.Conn) {
@@ -491,6 +547,9 @@ func (n *Node) handleConn(conn net.Conn) {
 
 		_ = conn.SetWriteDeadline(time.Now().Add(n.cfg.requestTimeout()))
 		if err := writeBinaryResp(conn, resp); err != nil {
+			if errors.Is(err, ErrFrameTooLarge) {
+				_ = writeBinaryResp(conn, InterQueryResp{Err: ErrFrameTooLarge.Error()})
+			}
 			return
 		}
 	}
@@ -536,14 +595,45 @@ func (n *Node) serve(req InterQueryReq) InterQueryResp {
 		}
 		return InterQueryResp{}
 
+	case OpInvalidate:
+		if ih, ok := handler.(InvalidationHandler); ok {
+			ih.InvalidateKey(req.Key)
+		}
+		return InterQueryResp{}
+
 	default:
 		return InterQueryResp{Err: fmt.Sprintf("jaydb cluster: unknown op %d", req.Op)}
 	}
 }
 
+// BroadcastInvalidate sends a best-effort cache invalidation notification for
+// (namespace, key) to every other peer currently in the cluster ring.
+func (n *Node) BroadcastInvalidate(ctx context.Context, namespace, key string) {
+	if n == nil || n.meshPool == nil {
+		return
+	}
+	selfAddr := n.SelfMeshAddr()
+	members := n.Members()
+	for _, m := range members {
+		if m.MeshAddr == "" || m.MeshAddr == selfAddr {
+			continue
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, _ = n.ExecuteInterQuery(reqCtx, m.MeshAddr, InterQueryReq{
+			Namespace: namespace,
+			Op:        OpInvalidate,
+			Key:       key,
+		})
+		cancel()
+	}
+}
+
 func (n *Node) authenticate(req InterQueryReq) error {
 	if n.cfg.ClusterSecret == "" {
-		return nil
+		if n.cfg.InsecureAllowUnauthenticatedMesh {
+			return nil
+		}
+		return ErrUnauthenticated
 	}
 
 	if req.Auth == "" {

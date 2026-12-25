@@ -49,6 +49,11 @@ type Config struct {
 	// TTL is the entry freshness window. Zero means the package default.
 	TTL time.Duration
 
+	// FixedTTL measures entry expiration from FetchedAt rather than sliding
+	// LastAccessed. Enable this for control-plane caches and any unclustered
+	// store that relies on TTL to bound revocation/staleness windows.
+	FixedTTL bool
+
 	// MaxObjectSize refuses to cache objects larger than this many bytes; they
 	// are still returned to the caller. Zero means no cap. One multi-megabyte
 	// document should not be able to flush an entire working set.
@@ -108,7 +113,8 @@ type Manager struct {
 	// for key A does not block a singleflight for key B.
 	sfCalls sync.Map // map[string]*singleflightCall
 
-	ttl           time.Duration
+	ttl           atomic.Int64 // stored as time.Duration nanoseconds
+	fixedTTL      bool
 	maxObjectSize int64
 
 	// budget is shared with the other Managers in this process. NEVER call a
@@ -143,10 +149,11 @@ func NewManagerWithConfig(driver storage.Driver, cfg Config) *Manager {
 
 	m := &Manager{
 		driver:        driver,
-		ttl:           ttl,
+		fixedTTL:      cfg.FixedTTL,
 		maxObjectSize: cfg.MaxObjectSize,
 		budget:        cfg.Budget,
 	}
+	m.ttl.Store(int64(ttl))
 
 	for i := range m.shards {
 		m.shards[i].items = make(map[string]*list.Element)
@@ -175,12 +182,17 @@ func (m *Manager) Close() {
 	}
 }
 
-// SetTTL sets the cache expiration duration.
+// SetTTL sets the cache expiration duration safely for concurrent readers.
 func (m *Manager) SetTTL(d time.Duration) {
 	if d <= 0 {
 		d = defaultTTL
 	}
-	m.ttl = d
+	m.ttl.Store(int64(d))
+}
+
+// TTL returns the configured cache expiration duration.
+func (m *Manager) TTL() time.Duration {
+	return time.Duration(m.ttl.Load())
 }
 
 // shardFor returns the cache shard responsible for the given key.
@@ -200,16 +212,21 @@ func objectSize(obj *storage.Object) int64 {
 // Get retrieves an object from cache or cold storage with singleflight coalescing.
 func (m *Manager) Get(ctx context.Context, key string) (*storage.Object, error) {
 	defer trace.StartRegion(ctx, "cache.get").End()
-	ttl := m.ttl
+	ttl := time.Duration(m.ttl.Load())
 	shard := m.shardFor(key)
 
 	// 1. Cache lookup under shard lock. A hit updates LastAccessed and moves
 	// the element to the front of the LRU list.
+	var expiredFreed int64
 	shardReg := trace.StartRegion(ctx, "cache.shard_lookup")
 	shard.mu.Lock()
 	if el, found := shard.items[key]; found {
 		item := el.Value.(*Item)
-		if ttl <= 0 || time.Since(item.LastAccessed) < ttl {
+		ref := item.LastAccessed
+		if m.fixedTTL {
+			ref = item.FetchedAt
+		}
+		if ttl <= 0 || time.Since(ref) < ttl {
 			obj := item.Object
 			item.LastAccessed = time.Now()
 			shard.lru.MoveToFront(el)
@@ -218,9 +235,13 @@ func (m *Manager) Get(ctx context.Context, key string) (*storage.Object, error) 
 			atomic.AddUint64(&m.hits, 1)
 			return obj, nil
 		}
+		expiredFreed = shard.removeElemLocked(el)
 	}
 	shard.mu.Unlock()
 	shardReg.End()
+	if expiredFreed > 0 && m.budget != nil {
+		m.budget.Release(expiredFreed)
+	}
 
 	atomic.AddUint64(&m.misses, 1)
 

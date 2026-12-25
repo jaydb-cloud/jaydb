@@ -28,12 +28,13 @@ func TestMultiNodeClusterFormation(t *testing.T) {
 	defer db1.Close()
 
 	node1, err := cluster.NewNode(cluster.NodeConfig{
-		NodeName:  "node-1",
-		BindAddr:  "127.0.0.1",
-		BindPort:  0,
-		QuicPort:  0,
-		Ring:      ring,
-		DBHandler: db1,
+		NodeName:      "node-1",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
+		DBHandler:     db1,
 	})
 	if err != nil {
 		t.Fatalf("node1 creation error: %v", err)
@@ -49,13 +50,14 @@ func TestMultiNodeClusterFormation(t *testing.T) {
 	defer db2.Close()
 
 	node2, err := cluster.NewNode(cluster.NodeConfig{
-		NodeName:  "node-2",
-		BindAddr:  "127.0.0.1",
-		BindPort:  0,
-		QuicPort:  0,
-		JoinAddrs: []string{node1.GossipAddr()},
-		Ring:      ring,
-		DBHandler: db2,
+		NodeName:      "node-2",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		JoinAddrs:     []string{node1.GossipAddr()},
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
+		DBHandler:     db2,
 	})
 	if err != nil {
 		t.Fatalf("node2 creation error: %v", err)
@@ -96,12 +98,13 @@ func TestCrossNodeRoutingViaQUIC(t *testing.T) {
 	defer db1.Close()
 
 	node1, err := cluster.NewNode(cluster.NodeConfig{
-		NodeName:  "node-1",
-		BindAddr:  "127.0.0.1",
-		BindPort:  0,
-		QuicPort:  0,
-		Ring:      ring,
-		DBHandler: db1,
+		NodeName:      "node-1",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
+		DBHandler:     db1,
 	})
 	if err != nil {
 		t.Fatalf("node1 creation error: %v", err)
@@ -121,13 +124,14 @@ func TestCrossNodeRoutingViaQUIC(t *testing.T) {
 	}
 
 	node2, err := cluster.NewNode(cluster.NodeConfig{
-		NodeName:  "node-2",
-		BindAddr:  "127.0.0.1",
-		BindPort:  0,
-		QuicPort:  0,
-		JoinAddrs: []string{node1.GossipAddr()},
-		Ring:      ring,
-		DBHandler: db1, // Both use db1 as handler for simplicity
+		NodeName:      "node-2",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		JoinAddrs:     []string{node1.GossipAddr()},
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
+		DBHandler:     db1, // Both use db1 as handler for simplicity
 	})
 	if err != nil {
 		t.Fatalf("node2 creation error: %v", err)
@@ -438,12 +442,13 @@ func TestCacheLocationInCluster(t *testing.T) {
 	defer db1.Close()
 
 	node1, err := cluster.NewNode(cluster.NodeConfig{
-		NodeName:  "node-1",
-		BindAddr:  "127.0.0.1",
-		BindPort:  0,
-		QuicPort:  0,
-		Ring:      ring,
-		DBHandler: db1,
+		NodeName:      "node-1",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
+		DBHandler:     db1,
 	})
 	if err != nil {
 		t.Fatalf("node1 creation error: %v", err)
@@ -453,12 +458,13 @@ func TestCacheLocationInCluster(t *testing.T) {
 	// Node 2 (Storage + DB 2)
 	store2 := memory.NewDriver()
 	node2, err := cluster.NewNode(cluster.NodeConfig{
-		NodeName:  "node-2",
-		BindAddr:  "127.0.0.1",
-		BindPort:  0,
-		QuicPort:  0,
-		JoinAddrs: []string{node1.GossipAddr()},
-		Ring:      ring,
+		NodeName:      "node-2",
+		BindAddr:      "127.0.0.1",
+		BindPort:      0,
+		QuicPort:      0,
+		JoinAddrs:     []string{node1.GossipAddr()},
+		Ring:          ring,
+		ClusterSecret: "test-cluster-secret-0123456789abcdef",
 	})
 	if err != nil {
 		t.Fatalf("node2 creation error: %v", err)

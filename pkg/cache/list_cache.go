@@ -25,6 +25,8 @@ const DefaultListMaxPages = 500
 type ListConfig struct {
 	TTL      time.Duration
 	MaxPages int
+	FixedTTL bool
+	Budget   *Budget
 }
 
 // ListCacheKey identifies a distinct listing query.
@@ -44,6 +46,7 @@ type listCacheEntry struct {
 	nextCursor   string
 	fetchedAt    time.Time
 	lastAccessed time.Time
+	size         int64
 }
 
 type listSingleflightCall struct {
@@ -56,9 +59,11 @@ type listSingleflightCall struct {
 // ListCache provides in-memory caching for storage.Driver.List queries with
 // LRU eviction, singleflight stampede coalescing, and prefix invalidation on writes.
 type ListCache struct {
-	driver storage.Driver
-	ttl    time.Duration
-	max    int
+	driver   storage.Driver
+	ttl      time.Duration
+	max      int
+	fixedTTL bool
+	budget   *Budget
 
 	mu    sync.Mutex
 	items map[ListCacheKey]*list.Element // key -> *list.Element(*listCacheEntry)
@@ -74,6 +79,17 @@ type ListCache struct {
 	invalidations uint64
 }
 
+func estimateListEntrySize(k ListCacheKey, metas []*storage.KeyMeta, next string) int64 {
+	size := int64(len(k.Prefix) + len(k.Cursor) + len(next) + 96)
+	for _, m := range metas {
+		if m == nil {
+			continue
+		}
+		size += int64(len(m.Key) + len(m.ETag) + 64)
+	}
+	return size
+}
+
 // NewListCache initializes a list query cache.
 func NewListCache(driver storage.Driver, cfg ListConfig) *ListCache {
 	ttl := cfg.TTL
@@ -85,13 +101,56 @@ func NewListCache(driver storage.Driver, cfg ListConfig) *ListCache {
 		max = DefaultListMaxPages
 	}
 
-	return &ListCache{
-		driver: driver,
-		ttl:    ttl,
-		max:    max,
-		items:  make(map[ListCacheKey]*list.Element),
-		lru:    list.New(),
+	c := &ListCache{
+		driver:   driver,
+		ttl:      ttl,
+		max:      max,
+		fixedTTL: cfg.FixedTTL,
+		budget:   cfg.Budget,
+		items:    make(map[ListCacheKey]*list.Element),
+		lru:      list.New(),
 	}
+	if cfg.Budget != nil {
+		cfg.Budget.Register(c)
+	}
+	return c
+}
+
+// Close unregisters the ListCache from its Budget (releasing all reserved bytes).
+func (c *ListCache) Close() {
+	if c.budget != nil {
+		c.budget.Unregister(c)
+		return
+	}
+	c.Purge()
+}
+
+// EvictOldest implements Evictor for shared Budget enforcement.
+func (c *ListCache) EvictOldest() (freed int64, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	oldest := c.lru.Back()
+	if oldest == nil {
+		return 0, false
+	}
+	entry := oldest.Value.(*listCacheEntry)
+	freed = entry.size
+	delete(c.items, entry.key)
+	c.lru.Remove(oldest)
+	atomic.AddUint64(&c.evictions, 1)
+	return freed, true
+}
+
+func (c *ListCache) isFresh(entry *listCacheEntry, now time.Time) bool {
+	if c.ttl <= 0 {
+		return true
+	}
+	ref := entry.lastAccessed
+	if c.fixedTTL {
+		ref = entry.fetchedAt
+	}
+	return now.Sub(ref) < c.ttl
 }
 
 // ListPage returns a page of listed keys, serving from cache if fresh or fetching from storage.
@@ -106,21 +165,28 @@ func (c *ListCache) ListPage(ctx context.Context, prefix string, opts storage.Li
 
 	// 1. Fast path: check cache
 	now := time.Now()
+	var expiredFreed int64
 	c.mu.Lock()
 	if el, found := c.items[k]; found {
 		entry := el.Value.(*listCacheEntry)
-		if c.ttl <= 0 || now.Sub(entry.lastAccessed) < c.ttl {
+		if c.isFresh(entry, now) {
 			entry.lastAccessed = now
 			c.lru.MoveToFront(el)
+			items := copyMetas(entry.items)
+			next := entry.nextCursor
 			c.mu.Unlock()
 			atomic.AddUint64(&c.hits, 1)
-			return copyMetas(entry.items), entry.nextCursor, nil
+			return items, next, nil
 		}
 		// Expired: remove immediately
+		expiredFreed = entry.size
 		c.lru.Remove(el)
 		delete(c.items, k)
 	}
 	c.mu.Unlock()
+	if expiredFreed > 0 && c.budget != nil {
+		c.budget.Release(expiredFreed)
+	}
 
 	// 2. Singleflight coalescing for concurrent misses
 	call := &listSingleflightCall{done: make(chan struct{})}
@@ -147,17 +213,20 @@ func (c *ListCache) ListPage(ctx context.Context, prefix string, opts storage.Li
 	}()
 
 	// Re-check cache under lock: another leader may have admitted right before LoadOrStore
+	now = time.Now()
 	c.mu.Lock()
 	if el, found := c.items[k]; found {
 		entry := el.Value.(*listCacheEntry)
-		if c.ttl <= 0 || time.Since(entry.lastAccessed) < c.ttl {
-			entry.lastAccessed = time.Now()
+		if c.isFresh(entry, now) {
+			entry.lastAccessed = now
 			c.lru.MoveToFront(el)
+			items := copyMetas(entry.items)
+			next := entry.nextCursor
 			c.mu.Unlock()
 			atomic.AddUint64(&c.hits, 1)
-			call.val = entry.items
-			call.next = entry.nextCursor
-			return copyMetas(entry.items), entry.nextCursor, nil
+			call.val = items
+			call.next = next
+			return items, next, nil
 		}
 	}
 	c.mu.Unlock()
@@ -171,15 +240,23 @@ func (c *ListCache) ListPage(ctx context.Context, prefix string, opts storage.Li
 		return nil, "", err
 	}
 
-	// 3. Admit to cache
+	// 3. Admit to cache (reserve budget BEFORE acquiring c.mu to respect lock ordering)
+	entrySize := estimateListEntrySize(k, metas, next)
+	if c.budget != nil && !c.budget.Reserve(entrySize) {
+		return copyMetas(metas), next, nil
+	}
+
+	var releaseBytes int64
 	c.mu.Lock()
 	now = time.Now()
 	if el, found := c.items[k]; found {
 		entry := el.Value.(*listCacheEntry)
+		releaseBytes += entry.size
 		entry.items = copyMetas(metas)
 		entry.nextCursor = next
 		entry.fetchedAt = now
 		entry.lastAccessed = now
+		entry.size = entrySize
 		c.lru.MoveToFront(el)
 	} else {
 		// Evict oldest if capacity reached
@@ -189,6 +266,7 @@ func (c *ListCache) ListPage(ctx context.Context, prefix string, opts storage.Li
 				break
 			}
 			oldEntry := oldest.Value.(*listCacheEntry)
+			releaseBytes += oldEntry.size
 			delete(c.items, oldEntry.key)
 			c.lru.Remove(oldest)
 			atomic.AddUint64(&c.evictions, 1)
@@ -200,9 +278,14 @@ func (c *ListCache) ListPage(ctx context.Context, prefix string, opts storage.Li
 			nextCursor:   next,
 			fetchedAt:    now,
 			lastAccessed: now,
+			size:         entrySize,
 		})
 	}
 	c.mu.Unlock()
+
+	if releaseBytes > 0 && c.budget != nil {
+		c.budget.Release(releaseBytes)
+	}
 
 	return copyMetas(metas), next, nil
 }
@@ -210,9 +293,8 @@ func (c *ListCache) ListPage(ctx context.Context, prefix string, opts storage.Li
 // InvalidateKey prunes every cached listing whose Prefix matches key.
 // Called whenever a document is written or deleted.
 func (c *ListCache) InvalidateKey(key string) {
+	var freed int64
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	var toRemove []*list.Element
 	for _, el := range c.items {
 		entry := el.Value.(*listCacheEntry)
@@ -226,17 +308,22 @@ func (c *ListCache) InvalidateKey(key string) {
 
 	for _, el := range toRemove {
 		entry := el.Value.(*listCacheEntry)
+		freed += entry.size
 		c.lru.Remove(el)
 		delete(c.items, entry.key)
 		atomic.AddUint64(&c.invalidations, 1)
+	}
+	c.mu.Unlock()
+
+	if freed > 0 && c.budget != nil {
+		c.budget.Release(freed)
 	}
 }
 
 // InvalidatePrefix prunes every cached listing under or overlapping prefix.
 func (c *ListCache) InvalidatePrefix(prefix string) {
+	var freed int64
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	var toRemove []*list.Element
 	for _, el := range c.items {
 		entry := el.Value.(*listCacheEntry)
@@ -249,19 +336,32 @@ func (c *ListCache) InvalidatePrefix(prefix string) {
 
 	for _, el := range toRemove {
 		entry := el.Value.(*listCacheEntry)
+		freed += entry.size
 		c.lru.Remove(el)
 		delete(c.items, entry.key)
 		atomic.AddUint64(&c.invalidations, 1)
+	}
+	c.mu.Unlock()
+
+	if freed > 0 && c.budget != nil {
+		c.budget.Release(freed)
 	}
 }
 
 // Purge removes all cached listing pages.
 func (c *ListCache) Purge() {
+	var freed int64
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	for _, el := range c.items {
+		freed += el.Value.(*listCacheEntry).size
+	}
 	c.items = make(map[ListCacheKey]*list.Element)
 	c.lru.Init()
+	c.mu.Unlock()
+
+	if freed > 0 && c.budget != nil {
+		c.budget.Release(freed)
+	}
 }
 
 // Size returns the count of currently cached listing pages.

@@ -242,12 +242,13 @@ func TestEmbeddedMode_FeatureParity(t *testing.T) {
 		// the other packages' cluster tests, which `go test ./...` runs as
 		// concurrent processes.
 		node1, err := cluster.NewNode(cluster.NodeConfig{
-			NodeName:  "test-node-1",
-			BindAddr:  "127.0.0.1",
-			BindPort:  0,
-			QuicPort:  0,
-			Ring:      ring,
-			DBHandler: db1,
+			NodeName:      "test-node-1",
+			BindAddr:      "127.0.0.1",
+			BindPort:      0,
+			QuicPort:      0,
+			Ring:          ring,
+			ClusterSecret: "test-cluster-secret-0123456789abcdef",
+			DBHandler:     db1,
 		})
 		if err != nil {
 			t.Fatalf("NewNode node1 failed: %v", err)

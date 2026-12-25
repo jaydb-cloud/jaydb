@@ -53,6 +53,11 @@ type Options struct {
 	// CacheTTL is the cache entry freshness window. 0 = cache package default.
 	CacheTTL time.Duration
 
+	// FixedCacheTTL measures cache expiration from FetchedAt instead of sliding
+	// LastAccessed. Set true for unclustered control-plane stores that rely on
+	// TTL to bound revocation/staleness windows.
+	FixedCacheTTL bool
+
 	// CacheMaxObjectSize refuses to cache objects above this size, in bytes.
 	// 0 = no cap.
 	CacheMaxObjectSize int64
@@ -63,7 +68,7 @@ type Options struct {
 	CacheBudget *cache.Budget
 
 	// ListCacheTTL is the freshness window for directory listing and prefix queries.
-	// 0 = default (30s). Negative (< 0) disables list caching.
+	// 0 = default (24h). Negative (< 0) disables list caching.
 	ListCacheTTL time.Duration
 
 	// ListCacheMaxPages caps the number of cached list pages. 0 = default (500).
@@ -158,6 +163,7 @@ func Open(opts Options) (DB, error) {
 
 	cacheMgr := cache.NewManagerWithConfig(opts.Storage, cache.Config{
 		TTL:           opts.CacheTTL,
+		FixedTTL:      opts.FixedCacheTTL,
 		MaxObjectSize: opts.CacheMaxObjectSize,
 		Budget:        opts.CacheBudget,
 	})
@@ -167,6 +173,8 @@ func Open(opts Options) (DB, error) {
 		listCache = cache.NewListCache(opts.Storage, cache.ListConfig{
 			TTL:      opts.ListCacheTTL,
 			MaxPages: opts.ListCacheMaxPages,
+			FixedTTL: opts.FixedCacheTTL,
+			Budget:   opts.CacheBudget,
 		})
 	}
 
@@ -504,7 +512,15 @@ func (d *database) GetRaw(ctx context.Context, key string) (*storage.Object, err
 	defer trace.StartRegion(ctx, "db.get_raw").End()
 	d.reconcileOwnership()
 
-	return d.cacheMgr.Get(ctx, key)
+	obj, err := d.cacheMgr.Get(ctx, key)
+	if err != nil || obj == nil {
+		return obj, err
+	}
+	cp := *obj
+	if obj.Value != nil {
+		cp.Value = append([]byte(nil), obj.Value...)
+	}
+	return &cp, nil
 }
 
 func (d *database) PutRaw(ctx context.Context, key string, value []byte, expectedETag string) (*storage.Object, error) {
@@ -514,6 +530,9 @@ func (d *database) PutRaw(ctx context.Context, key string, value []byte, expecte
 	obj, err := d.cacheMgr.Put(ctx, key, value, expectedETag)
 	if err == nil && d.listCache != nil {
 		d.listCache.InvalidateKey(key)
+	}
+	if err == nil && d.opts.ClusterNode != nil {
+		d.opts.ClusterNode.BroadcastInvalidate(ctx, d.opts.Namespace, key)
 	}
 	return obj, err
 }
@@ -526,7 +545,26 @@ func (d *database) DeleteRaw(ctx context.Context, key string, expectedETag strin
 	if err == nil && d.listCache != nil {
 		d.listCache.InvalidateKey(key)
 	}
+	if err == nil && d.opts.ClusterNode != nil {
+		d.opts.ClusterNode.BroadcastInvalidate(ctx, d.opts.Namespace, key)
+	}
 	return err
+}
+
+// InvalidateKey implements cluster.InvalidationHandler so remote writes
+// invalidate both the document cache and ListCache on peer nodes.
+func (d *database) InvalidateKey(key string) {
+	if d.cacheMgr != nil {
+		d.cacheMgr.Invalidate(key)
+	}
+	if d.listCache != nil {
+		d.listCache.InvalidateKey(key)
+	}
+}
+
+// Namespace returns the configured cluster namespace for this database.
+func (d *database) Namespace() string {
+	return d.opts.Namespace
 }
 
 // listPageSize is the number of keys requested from storage per underlying
@@ -654,7 +692,7 @@ func (d *database) PartitionKey(key string) string {
 
 func (d *database) Close() error {
 	if d.listCache != nil {
-		d.listCache.Purge()
+		d.listCache.Close()
 	}
 	if d.opts.ClusterNode != nil {
 		// Stop serving forwarded requests for this namespace before tearing the

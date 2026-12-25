@@ -191,7 +191,7 @@ func TestWritesFillCache(t *testing.T) {
 func TestDefaultTTLIs24Hours(t *testing.T) {
 	mem := memory.NewDriver()
 	mgr := NewManager(mem)
-	if mgr.ttl != 24*time.Hour {
-		t.Fatalf("expected default TTL to be 24h, got %v", mgr.ttl)
+	if mgr.TTL() != 24*time.Hour {
+		t.Fatalf("expected default TTL to be 24h, got %v", mgr.TTL())
 	}
 }
