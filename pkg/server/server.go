@@ -5,16 +5,21 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strings"
 	"time"
 
 	"github.com/avivklas/jaydb/pkg/cluster"
 	"github.com/avivklas/jaydb/pkg/db"
+	"github.com/avivklas/jaydb/pkg/errreport"
 	"github.com/avivklas/jaydb/pkg/metrics"
 	"github.com/avivklas/jaydb/pkg/sharding"
 	"github.com/avivklas/jaydb/pkg/storage"
+	"github.com/avivklas/jaydb/pkg/storage/fs"
+	"github.com/avivklas/jaydb/pkg/storage/s3"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/valyala/fasthttp"
 	"github.com/valyala/fasthttp/fasthttpadaptor"
@@ -137,7 +142,7 @@ func (s *Server) handleRequestInner(ctx *fasthttp.RequestCtx) {
 
 	ctx.Response.Header.Set("X-Content-Type-Options", "nosniff")
 
-	// Defer metrics recording
+	// Defer metrics recording (runs after panic recovery sets 500 status)
 	defer func() {
 		duration := time.Since(start).Seconds()
 		status := fmt.Sprintf("%d", ctx.Response.StatusCode())
@@ -146,6 +151,16 @@ func (s *Server) handleRequestInner(ctx *fasthttp.RequestCtx) {
 		respSize := len(ctx.Response.Body())
 
 		metrics.RecordHTTPRequest(method, pathPrefix, status, duration, reqSize, respSize)
+	}()
+
+	// Recover panics so a bad handler/middleware/driver cannot crash the FastHTTP worker/process.
+	defer func() {
+		if r := recover(); r != nil {
+			errreport.ReportPanic(context.Background(), "server", "handle_request", r,
+				slog.String("method", method),
+				slog.String("path_prefix", s.getPathPrefix(path)))
+			ctx.Error("internal server error", fasthttp.StatusInternalServerError)
+		}
 	}()
 
 	if path == "/v1/health" {
@@ -264,20 +279,28 @@ func (s *Server) forwardGetViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 
 	if err != nil {
 		metrics.RecordDBOperation("get", "error", duration)
+		errreport.ReportError(reqCtx, "server", "forward_get", err, slog.String("target_node", targetNode))
+		if errors.Is(err, context.DeadlineExceeded) {
+			ctx.Error("mesh forward timeout", fasthttp.StatusGatewayTimeout)
+			return
+		}
 		ctx.Error("mesh forward error", fasthttp.StatusBadGateway)
 		return
 	}
 	if resp.Err != "" {
-		metrics.RecordDBOperation("get", "error", duration)
 		if resp.Err == storage.ErrNotFound.Error() {
+			metrics.RecordDBOperation("get", "not_found", duration)
 			ctx.Error("document not found", fasthttp.StatusNotFound)
 			return
 		}
+		metrics.RecordDBOperation("get", "error", duration)
+		errreport.ReportError(reqCtx, "server", "forward_get", errors.New(resp.Err), slog.String("target_node", targetNode))
 		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
 	if resp.Object == nil {
 		metrics.RecordDBOperation("get", "error", duration)
+		errreport.ReportError(reqCtx, "server", "forward_get", cluster.ErrIncompleteResponse, slog.String("target_node", targetNode))
 		ctx.Error("document not found", fasthttp.StatusNotFound)
 		return
 	}
@@ -323,21 +346,44 @@ func (s *Server) forwardPutViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 
 	if err != nil {
 		metrics.RecordDBOperation("put", "error", duration)
+		errreport.ReportError(reqCtx, "server", "forward_put", err, slog.String("target_node", targetNode))
+		if errors.Is(err, context.DeadlineExceeded) {
+			ctx.Error("mesh forward timeout", fasthttp.StatusGatewayTimeout)
+			return
+		}
 		ctx.Error("mesh forward error", fasthttp.StatusBadGateway)
 		return
 	}
 	if resp.Err != "" {
-		metrics.RecordDBOperation("put", "error", duration)
-		if resp.Err == storage.ErrVersionMismatch.Error() || resp.Err == storage.ErrAlreadyExists.Error() {
+		if resp.Err == storage.ErrVersionMismatch.Error() || resp.Err == storage.ErrAlreadyExists.Error() ||
+			(expectedETag != "" && resp.Err == storage.ErrNotFound.Error()) {
+			metrics.CASConflicts.WithLabelValues("put").Inc()
+			metrics.RecordDBOperation("put", "cas_conflict", duration)
 			ctx.Error("CAS precondition failed: "+resp.Err, fasthttp.StatusPreconditionFailed)
 			return
 		}
+		metrics.RecordDBOperation("put", "error", duration)
+		errreport.ReportError(reqCtx, "server", "forward_put", errors.New(resp.Err), slog.String("target_node", targetNode))
 		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
 	if resp.Object == nil {
 		metrics.RecordDBOperation("put", "error", duration)
+		errreport.ReportError(reqCtx, "server", "forward_put", cluster.ErrIncompleteResponse, slog.String("target_node", targetNode))
 		ctx.Error("put returned no object", fasthttp.StatusInternalServerError)
+		return
+	}
+
+	meta := db.Meta{
+		Key:     resp.Object.Key,
+		ETag:    resp.Object.ETag,
+		ModTime: resp.Object.ModTime,
+	}
+	respBody, err := json.Marshal(meta)
+	if err != nil {
+		metrics.RecordDBOperation("put", "error", duration)
+		errreport.ReportError(reqCtx, "server", "forward_put_marshal", err)
+		ctx.Error("failed to encode response", fasthttp.StatusInternalServerError)
 		return
 	}
 
@@ -347,12 +393,6 @@ func (s *Server) forwardPutViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 	ctx.Response.Header.Set("ETag", resp.Object.ETag)
 	ctx.SetContentType("application/json")
 	ctx.SetStatusCode(fasthttp.StatusOK)
-	meta := db.Meta{
-		Key:     resp.Object.Key,
-		ETag:    resp.Object.ETag,
-		ModTime: resp.Object.ModTime,
-	}
-	respBody, _ := json.Marshal(meta)
 	ctx.SetBody(respBody)
 }
 
@@ -370,19 +410,28 @@ func (s *Server) forwardDeleteViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.C
 
 	if err != nil {
 		metrics.RecordDBOperation("delete", "error", duration)
+		errreport.ReportError(reqCtx, "server", "forward_delete", err, slog.String("target_node", targetNode))
+		if errors.Is(err, context.DeadlineExceeded) {
+			ctx.Error("mesh forward timeout", fasthttp.StatusGatewayTimeout)
+			return
+		}
 		ctx.Error("mesh forward error", fasthttp.StatusBadGateway)
 		return
 	}
 	if resp.Err != "" {
-		metrics.RecordDBOperation("delete", "error", duration)
 		if resp.Err == storage.ErrNotFound.Error() {
+			metrics.RecordDBOperation("delete", "not_found", duration)
 			ctx.Error("document not found", fasthttp.StatusNotFound)
 			return
 		}
 		if resp.Err == storage.ErrVersionMismatch.Error() {
+			metrics.CASConflicts.WithLabelValues("delete").Inc()
+			metrics.RecordDBOperation("delete", "cas_conflict", duration)
 			ctx.Error("CAS precondition failed", fasthttp.StatusPreconditionFailed)
 			return
 		}
+		metrics.RecordDBOperation("delete", "error", duration)
+		errreport.ReportError(reqCtx, "server", "forward_delete", errors.New(resp.Err), slog.String("target_node", targetNode))
 		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
@@ -402,9 +451,20 @@ func (s *Server) handleGet(ctx *fasthttp.RequestCtx, key string) {
 	duration := time.Since(start).Seconds()
 
 	if err != nil {
-		metrics.RecordDBOperation("get", "error", duration)
-		if err == storage.ErrNotFound {
+		if errors.Is(err, storage.ErrNotFound) {
+			metrics.RecordDBOperation("get", "not_found", duration)
 			ctx.Error("document not found", fasthttp.StatusNotFound)
+			return
+		}
+		if isInvalidKeyErr(err) {
+			metrics.RecordDBOperation("get", "error", duration)
+			ctx.Error("invalid key", fasthttp.StatusBadRequest)
+			return
+		}
+		metrics.RecordDBOperation("get", "error", duration)
+		errreport.ReportError(reqCtx, "server", "handle_get", err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			ctx.Error("storage request timed out", fasthttp.StatusGatewayTimeout)
 			return
 		}
 		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
@@ -453,14 +513,33 @@ func (s *Server) handlePut(ctx *fasthttp.RequestCtx, key string) {
 	duration := time.Since(start).Seconds()
 
 	if err != nil {
-		if err == storage.ErrVersionMismatch || err == storage.ErrAlreadyExists {
+		if errors.Is(err, storage.ErrVersionMismatch) || errors.Is(err, storage.ErrAlreadyExists) ||
+			(ifMatch != "" && errors.Is(err, storage.ErrNotFound)) {
 			metrics.CASConflicts.WithLabelValues("put").Inc()
 			metrics.RecordDBOperation("put", "cas_conflict", duration)
 			ctx.Error("CAS precondition failed: "+err.Error(), fasthttp.StatusPreconditionFailed)
 			return
 		}
+		if isInvalidKeyErr(err) {
+			metrics.RecordDBOperation("put", "error", duration)
+			ctx.Error("invalid key", fasthttp.StatusBadRequest)
+			return
+		}
 		metrics.RecordDBOperation("put", "error", duration)
+		errreport.ReportError(reqCtx, "server", "handle_put", err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			ctx.Error("storage request timed out", fasthttp.StatusGatewayTimeout)
+			return
+		}
 		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
+		return
+	}
+
+	respBody, err := json.Marshal(meta)
+	if err != nil {
+		metrics.RecordDBOperation("put", "error", duration)
+		errreport.ReportError(reqCtx, "server", "handle_put_marshal", err)
+		ctx.Error("failed to encode response", fasthttp.StatusInternalServerError)
 		return
 	}
 
@@ -470,7 +549,6 @@ func (s *Server) handlePut(ctx *fasthttp.RequestCtx, key string) {
 	ctx.Response.Header.Set("ETag", meta.ETag)
 	ctx.SetContentType("application/json")
 	ctx.SetStatusCode(fasthttp.StatusOK)
-	respBody, _ := json.Marshal(meta)
 	ctx.SetBody(respBody)
 }
 
@@ -491,18 +569,28 @@ func (s *Server) handleDelete(ctx *fasthttp.RequestCtx, key string) {
 	duration := time.Since(start).Seconds()
 
 	if err != nil {
-		if err == storage.ErrNotFound {
+		if errors.Is(err, storage.ErrNotFound) {
 			metrics.RecordDBOperation("delete", "not_found", duration)
 			ctx.Error("document not found", fasthttp.StatusNotFound)
 			return
 		}
-		if err == storage.ErrVersionMismatch {
+		if errors.Is(err, storage.ErrVersionMismatch) {
 			metrics.CASConflicts.WithLabelValues("delete").Inc()
 			metrics.RecordDBOperation("delete", "cas_conflict", duration)
 			ctx.Error("CAS precondition failed", fasthttp.StatusPreconditionFailed)
 			return
 		}
+		if isInvalidKeyErr(err) {
+			metrics.RecordDBOperation("delete", "error", duration)
+			ctx.Error("invalid key", fasthttp.StatusBadRequest)
+			return
+		}
 		metrics.RecordDBOperation("delete", "error", duration)
+		errreport.ReportError(reqCtx, "server", "handle_delete", err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			ctx.Error("storage request timed out", fasthttp.StatusGatewayTimeout)
+			return
+		}
 		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
@@ -532,8 +620,26 @@ func (s *Server) handleList(ctx *fasthttp.RequestCtx, prefix string) {
 	duration := time.Since(start).Seconds()
 
 	if err != nil {
+		if isInvalidKeyErr(err) {
+			metrics.RecordDBOperation("list", "error", duration)
+			ctx.Error("invalid prefix", fasthttp.StatusBadRequest)
+			return
+		}
 		metrics.RecordDBOperation("list", "error", duration)
+		errreport.ReportError(reqCtx, "server", "handle_list", err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			ctx.Error("storage request timed out", fasthttp.StatusGatewayTimeout)
+			return
+		}
 		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
+		return
+	}
+
+	buf := new(bytes.Buffer)
+	if err := json.NewEncoder(buf).Encode(items); err != nil {
+		metrics.RecordDBOperation("list", "error", duration)
+		errreport.ReportError(reqCtx, "server", "handle_list_encode", err)
+		ctx.Error("failed to encode response", fasthttp.StatusInternalServerError)
 		return
 	}
 
@@ -541,10 +647,11 @@ func (s *Server) handleList(ctx *fasthttp.RequestCtx, prefix string) {
 
 	ctx.SetContentType("application/json")
 	ctx.SetStatusCode(fasthttp.StatusOK)
-
-	buf := new(bytes.Buffer)
-	_ = json.NewEncoder(buf).Encode(items)
 	ctx.SetBody(buf.Bytes())
+}
+
+func isInvalidKeyErr(err error) bool {
+	return errors.Is(err, fs.ErrInvalidKey) || errors.Is(err, s3.ErrInvalidKey)
 }
 
 // ListenAndServe starts the FastHTTP server on addr.

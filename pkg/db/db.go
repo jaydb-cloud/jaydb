@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"runtime/trace"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 	"github.com/avivklas/jaydb/pkg/cache"
 	"github.com/avivklas/jaydb/pkg/cluster"
 	"github.com/avivklas/jaydb/pkg/encoding"
+	"github.com/avivklas/jaydb/pkg/errreport"
 	"github.com/avivklas/jaydb/pkg/sharding"
 	"github.com/avivklas/jaydb/pkg/storage"
 	"github.com/avivklas/jaydb/pkg/storage/memory"
@@ -329,6 +331,14 @@ func (d *database) Get(ctx context.Context, key string, dest any) (*Meta, error)
 			if err == nil && resp.Err != "" {
 				return nil, mapErrorString(resp.Err)
 			}
+			// Guard protocol anomaly: a peer answered with neither an object nor an error.
+			if err == nil && resp.Object == nil {
+				incompleteErr := fmt.Errorf("inter-query to %s: %w", targetNode, cluster.ErrIncompleteResponse)
+				errreport.ReportError(ctx, "db", "interquery_get", incompleteErr,
+					slog.String("target_node", targetNode),
+					slog.String("namespace", d.opts.Namespace))
+				return nil, incompleteErr
+			}
 			// Transport failure: fall through to a local read. The document
 			// lives in the same cold storage regardless of which node reads it,
 			// so routing is a cache optimization, not a correctness requirement
@@ -340,6 +350,9 @@ func (d *database) Get(ctx context.Context, key string, dest any) (*Meta, error)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			errreport.ReportWarning(ctx, "db", "interquery_get_fallback", err,
+				slog.String("target_node", targetNode),
+				slog.String("namespace", d.opts.Namespace))
 			nonOwner = true
 			// Fall through to local read below.
 		}
@@ -691,6 +704,7 @@ func (d *database) PartitionKey(key string) string {
 }
 
 func (d *database) Close() error {
+	var errs []error
 	if d.listCache != nil {
 		d.listCache.Close()
 	}
@@ -703,7 +717,9 @@ func (d *database) Close() error {
 		// legacy mode). For multi-tenant hosts sharing a ClusterNode across
 		// namespaces, the host manages ClusterNode's lifecycle.
 		if d.opts.Namespace == "" {
-			_ = d.opts.ClusterNode.Close()
+			if err := d.opts.ClusterNode.Close(); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 
@@ -717,7 +733,10 @@ func (d *database) Close() error {
 		budget.Unregister(d.cacheMgr)
 	}
 
-	return d.storageDrive.Close()
+	if err := d.storageDrive.Close(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 // ClusterNode returns the configured ClusterNode, or nil if running in standalone mode.
@@ -733,6 +752,14 @@ func mapErrorString(errStr string) error {
 		return storage.ErrAlreadyExists
 	case storage.ErrVersionMismatch.Error():
 		return storage.ErrVersionMismatch
+	case cluster.ErrUnauthenticated.Error():
+		return cluster.ErrUnauthenticated
+	case cluster.ErrIncompleteResponse.Error():
+		return cluster.ErrIncompleteResponse
+	case context.DeadlineExceeded.Error():
+		return context.DeadlineExceeded
+	case context.Canceled.Error():
+		return context.Canceled
 	default:
 		return errors.New(errStr)
 	}

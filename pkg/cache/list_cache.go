@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/avivklas/jaydb/pkg/errreport"
 	"github.com/avivklas/jaydb/pkg/storage"
 )
 
@@ -208,6 +209,13 @@ func (c *ListCache) ListPage(ctx context.Context, prefix string, opts storage.Li
 	atomic.AddUint64(&c.misses, 1)
 
 	defer func() {
+		if r := recover(); r != nil {
+			call.err = fmt.Errorf("list cache singleflight panic: %v", r)
+			errreport.ReportPanic(ctx, "cache.list", "singleflight_list", r)
+			c.sfCalls.Delete(k)
+			close(call.done)
+			panic(r)
+		}
 		c.sfCalls.Delete(k)
 		close(call.done)
 	}()
