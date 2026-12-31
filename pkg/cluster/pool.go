@@ -5,7 +5,9 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -94,7 +96,23 @@ func NewPeerPool(parentCtx context.Context, cfg PeerPoolConfig, parentNode *Node
 
 	// Proactively warm up connections in the background
 	go func() {
-		_ = p.EnsureConnected(ctx)
+		defer func() {
+			if r := recover(); r != nil {
+				slog.ErrorContext(ctx, "jaydb cluster: panic in peer pool warmup",
+					"component", "cluster.pool",
+					"op", "warmup",
+					"target", cfg.TargetAddr,
+					"panic", r,
+					"stack", string(debug.Stack()))
+			}
+		}()
+		if err := p.EnsureConnected(ctx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, ErrPeerPoolClosed) {
+			slog.WarnContext(ctx, "jaydb cluster: peer pool warmup failed",
+				"component", "cluster.pool",
+				"op", "warmup",
+				"target", cfg.TargetAddr,
+				"error", err)
+		}
 	}()
 
 	return p
@@ -173,7 +191,7 @@ func (p *PeerPool) EnsureConnected(ctx context.Context) error {
 		conn, err := p.dialPeer(ctx)
 		if err != nil {
 			<-p.connSem
-			return err
+			return fmt.Errorf("dial peer %s: %w", p.cfg.TargetAddr, err)
 		}
 
 		p.mu.RLock()
@@ -261,12 +279,17 @@ func (p *PeerPool) DropConn(conn net.Conn) {
 
 // isConnClosed probes if a socket has been closed or reset by the remote peer.
 func isConnClosed(conn net.Conn) bool {
-	_ = conn.SetReadDeadline(time.Now())
+	if err := conn.SetReadDeadline(time.Now()); err != nil {
+		return true
+	}
 	var b [1]byte
 	n, err := conn.Read(b[:])
-	_ = conn.SetReadDeadline(time.Time{})
+	if clearErr := conn.SetReadDeadline(time.Time{}); clearErr != nil {
+		return true
+	}
 	if err != nil {
-		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
 			return false // No data ready, connection is still alive
 		}
 		return true // EOF or connection reset

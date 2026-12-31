@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"runtime/trace"
@@ -21,6 +22,9 @@ import (
 
 	"github.com/avivklas/jaydb/pkg/storage"
 )
+
+// ErrObjectTooLarge is returned when an S3 object exceeds Config.MaxObjectSize.
+var ErrObjectTooLarge = errors.New("s3 storage: object exceeds maximum allowed size")
 
 // defaultMaxObjectSize caps S3 GetObject body reads when Config.MaxObjectSize is unset.
 const defaultMaxObjectSize int64 = 100 << 20 // 100 MiB
@@ -178,7 +182,14 @@ func (d *Driver) Get(ctx context.Context, key string) (*storage.Object, error) {
 		}
 		return nil, fmt.Errorf("s3 get failed: %w", err)
 	}
-	defer out.Body.Close()
+	defer func() {
+		if closeErr := out.Body.Close(); closeErr != nil {
+			slog.WarnContext(ctx, "jaydb s3: failed to close response body",
+				"component", "storage.s3",
+				"op", "close_body",
+				"error", closeErr)
+		}
+	}()
 
 	bodyRegion := trace.StartRegion(ctx, "s3.read_body")
 	data, err := io.ReadAll(io.LimitReader(out.Body, d.maxObjectSize+1))
@@ -187,7 +198,7 @@ func (d *Driver) Get(ctx context.Context, key string) (*storage.Object, error) {
 		return nil, fmt.Errorf("s3 read body failed: %w", err)
 	}
 	if int64(len(data)) > d.maxObjectSize {
-		return nil, fmt.Errorf("s3 object %q exceeds maximum allowed size (%d bytes)", key, d.maxObjectSize)
+		return nil, fmt.Errorf("%w: key %q exceeds %d bytes", ErrObjectTooLarge, key, d.maxObjectSize)
 	}
 
 	etag := ""

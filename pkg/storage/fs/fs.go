@@ -3,6 +3,7 @@ package fs
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -137,7 +138,12 @@ func (d *Driver) Put(ctx context.Context, key string, value []byte, expectedETag
 		return nil, err
 	}
 	info, statErr := os.Stat(filePath)
-	exists := statErr == nil
+	var exists bool
+	if statErr == nil {
+		exists = true
+	} else if !os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("fs storage stat existing error: %w", statErr)
+	}
 
 	if expectedETag != "" {
 		if expectedETag == storage.MatchAnyETag {
@@ -165,11 +171,16 @@ func (d *Driver) Put(ctx context.Context, key string, value []byte, expectedETag
 
 	tmpPath := fmt.Sprintf("%s.tmp.%d", filePath, time.Now().UnixNano())
 	if err := os.WriteFile(tmpPath, value, 0600); err != nil {
+		if rmErr := os.Remove(tmpPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return nil, fmt.Errorf("fs storage write temp file error: %w", errors.Join(err, fmt.Errorf("cleanup temp file: %w", rmErr)))
+		}
 		return nil, fmt.Errorf("fs storage write temp file error: %w", err)
 	}
 
 	if err := os.Rename(tmpPath, filePath); err != nil {
-		_ = os.Remove(tmpPath)
+		if rmErr := os.Remove(tmpPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return nil, fmt.Errorf("fs storage atomic rename error: %w", errors.Join(err, fmt.Errorf("cleanup temp file: %w", rmErr)))
+		}
 		return nil, fmt.Errorf("fs storage atomic rename error: %w", err)
 	}
 
@@ -235,8 +246,17 @@ func (d *Driver) List(ctx context.Context, prefix string, opts storage.ListOptio
 	}
 	var candidates []candidate
 
-	err := filepath.Walk(d.rootDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+	err := filepath.Walk(d.rootDir, func(path string, info os.FileInfo, walkErr error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if walkErr != nil {
+			if os.IsNotExist(walkErr) && path != d.rootDir {
+				return nil
+			}
+			return walkErr
+		}
+		if info.IsDir() {
 			return nil
 		}
 		if !strings.HasSuffix(path, ".data") {
@@ -245,7 +265,7 @@ func (d *Driver) List(ctx context.Context, prefix string, opts storage.ListOptio
 
 		rel, relErr := filepath.Rel(d.rootDir, path)
 		if relErr != nil {
-			return nil
+			return fmt.Errorf("fs storage relative path %q: %w", path, relErr)
 		}
 
 		key := d.pathToKey(rel)
@@ -283,7 +303,10 @@ func (d *Driver) List(ctx context.Context, prefix string, opts storage.ListOptio
 		}
 		data, readErr := os.ReadFile(c.path)
 		if readErr != nil {
-			continue
+			if os.IsNotExist(readErr) {
+				continue
+			}
+			return nil, "", fmt.Errorf("fs storage list read %q: %w", c.key, readErr)
 		}
 		results = append(results, &storage.KeyMeta{
 			Key:     c.key,

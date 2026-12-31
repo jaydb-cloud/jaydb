@@ -208,6 +208,12 @@ func (c *ListCache) ListPage(ctx context.Context, prefix string, opts storage.Li
 	atomic.AddUint64(&c.misses, 1)
 
 	defer func() {
+		if r := recover(); r != nil {
+			call.err = fmt.Errorf("list cache singleflight panic: %v", r)
+			c.sfCalls.Delete(k)
+			close(call.done)
+			panic(r)
+		}
 		c.sfCalls.Delete(k)
 		close(call.done)
 	}()

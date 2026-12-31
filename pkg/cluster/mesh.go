@@ -14,8 +14,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"math/big"
 	"net"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"time"
@@ -416,7 +419,13 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	n.bindPort = int(mlist.LocalNode().Port)
 
 	if len(cfg.JoinAddrs) > 0 {
-		_, _ = mlist.Join(cfg.JoinAddrs)
+		if _, err := mlist.Join(cfg.JoinAddrs); err != nil {
+			slog.WarnContext(n.ctx, "jaydb cluster: memberlist join failed",
+				"component", "cluster.mesh",
+				"op", "memberlist_join",
+				"join_addr_count", len(cfg.JoinAddrs),
+				"error", err)
+		}
 	}
 
 	// Sync initial memberlist members into ring and mesh connection pool
@@ -471,13 +480,31 @@ func (d *nodeDelegate) MergeRemoteState(buf []byte, join bool)     {}
 
 func (n *Node) acceptLoop() {
 	defer n.wg.Done()
+	defer func() {
+		if r := recover(); r != nil {
+			slog.ErrorContext(n.ctx, "jaydb cluster: panic in mesh accept loop",
+				"component", "cluster.mesh",
+				"op", "accept_loop",
+				"panic", r,
+				"stack", string(debug.Stack()))
+		}
+	}()
 	for {
 		conn, err := n.meshLn.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) || n.ctx.Err() != nil {
+				return
+			}
+			slog.ErrorContext(n.ctx, "jaydb cluster: mesh accept failed",
+				"component", "cluster.mesh",
+				"op", "accept",
+				"error", err)
+			timer := time.NewTimer(50 * time.Millisecond)
 			select {
 			case <-n.ctx.Done():
+				timer.Stop()
 				return
-			default:
+			case <-timer.C:
 				continue
 			}
 		}
@@ -488,6 +515,9 @@ func (n *Node) acceptLoop() {
 			select {
 			case n.handshakeSem <- struct{}{}:
 			default:
+				slog.WarnContext(n.ctx, "jaydb cluster: handshake concurrency limit reached, shedding connection",
+					"component", "cluster.mesh",
+					"op", "shed_handshake")
 				_ = conn.Close()
 				continue
 			}
@@ -498,6 +528,9 @@ func (n *Node) acceptLoop() {
 		select {
 		case n.connSem <- struct{}{}:
 		default:
+			slog.WarnContext(n.ctx, "jaydb cluster: connection concurrency limit reached, shedding connection",
+				"component", "cluster.mesh",
+				"op", "shed_conn")
 			_ = conn.Close()
 			continue
 		}
@@ -507,25 +540,52 @@ func (n *Node) acceptLoop() {
 }
 
 func (n *Node) handshakeAndServe(rawConn net.Conn) {
+	handedOff := false
+	hsReleased := false
+	defer func() {
+		if r := recover(); r != nil {
+			slog.ErrorContext(n.ctx, "jaydb cluster: panic in mesh TLS handshake",
+				"component", "cluster.mesh",
+				"op", "handshake_and_serve",
+				"panic", r,
+				"stack", string(debug.Stack()))
+		}
+		if !hsReleased {
+			<-n.handshakeSem
+		}
+		if !handedOff {
+			n.wg.Done()
+		}
+	}()
+
 	tlsConn := tls.Server(rawConn, n.serverTLS)
 	hsCtx, cancel := context.WithTimeout(n.ctx, defaultHandshakeTimeout)
 	err := tlsConn.HandshakeContext(hsCtx)
 	cancel()
 	<-n.handshakeSem
+	hsReleased = true
 
 	if err != nil {
+		if n.ctx.Err() == nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+			slog.WarnContext(n.ctx, "jaydb cluster: mesh TLS handshake failed",
+				"component", "cluster.mesh",
+				"op", "tls_handshake",
+				"error", err)
+		}
 		_ = tlsConn.Close()
-		n.wg.Done()
 		return
 	}
 
 	select {
 	case n.connSem <- struct{}{}:
 	default:
+		slog.WarnContext(n.ctx, "jaydb cluster: connection concurrency limit reached after TLS handshake",
+			"component", "cluster.mesh",
+			"op", "shed_conn")
 		_ = tlsConn.Close()
-		n.wg.Done()
 		return
 	}
+	handedOff = true
 	n.handleConn(tlsConn)
 }
 
@@ -534,25 +594,86 @@ func (n *Node) handleConn(conn net.Conn) {
 	defer func() {
 		<-n.connSem
 	}()
-	defer conn.Close()
+	defer func() {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) && n.ctx.Err() == nil {
+			slog.WarnContext(n.ctx, "jaydb cluster: failed to close mesh connection",
+				"component", "cluster.mesh",
+				"op", "close_conn",
+				"error", err)
+		}
+	}()
+	defer func() {
+		if r := recover(); r != nil {
+			slog.ErrorContext(n.ctx, "jaydb cluster: panic in mesh connection handler",
+				"component", "cluster.mesh",
+				"op", "handle_conn",
+				"panic", r,
+				"stack", string(debug.Stack()))
+		}
+	}()
 
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(defaultIdleReadTimeout))
+		if err := conn.SetReadDeadline(time.Now().Add(defaultIdleReadTimeout)); err != nil {
+			if n.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+				slog.WarnContext(n.ctx, "jaydb cluster: failed to set mesh read deadline",
+					"component", "cluster.mesh",
+					"op", "set_read_deadline",
+					"error", err)
+			}
+			return
+		}
 		req, err := readBinaryReq(conn)
 		if err != nil {
+			if !isBenignConnErr(err) && n.ctx.Err() == nil {
+				slog.WarnContext(n.ctx, "jaydb cluster: failed to read mesh request",
+					"component", "cluster.mesh",
+					"op", "read_req",
+					"error", err)
+			}
 			return
 		}
 
 		resp := n.serve(req)
 
-		_ = conn.SetWriteDeadline(time.Now().Add(n.cfg.requestTimeout()))
+		if err := conn.SetWriteDeadline(time.Now().Add(n.cfg.requestTimeout())); err != nil {
+			if n.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+				slog.WarnContext(n.ctx, "jaydb cluster: failed to set mesh write deadline",
+					"component", "cluster.mesh",
+					"op", "set_write_deadline",
+					"error", err)
+			}
+			return
+		}
 		if err := writeBinaryResp(conn, resp); err != nil {
 			if errors.Is(err, ErrFrameTooLarge) {
-				_ = writeBinaryResp(conn, InterQueryResp{Err: ErrFrameTooLarge.Error()})
+				slog.ErrorContext(n.ctx, "jaydb cluster: mesh response exceeded max frame size",
+					"component", "cluster.mesh",
+					"op", "write_resp",
+					"namespace", req.Namespace,
+					"error", err)
+				if fbErr := writeBinaryResp(conn, InterQueryResp{Err: ErrFrameTooLarge.Error()}); fbErr != nil && !isBenignConnErr(fbErr) {
+					slog.WarnContext(n.ctx, "jaydb cluster: failed to send fallback mesh error response",
+						"component", "cluster.mesh",
+						"op", "write_resp_fallback",
+						"error", fbErr)
+				}
+			} else if !isBenignConnErr(err) && n.ctx.Err() == nil {
+				slog.WarnContext(n.ctx, "jaydb cluster: failed to write mesh response",
+					"component", "cluster.mesh",
+					"op", "write_resp",
+					"error", err)
 			}
 			return
 		}
 	}
+}
+
+func isBenignConnErr(err error) bool {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func (n *Node) serve(req InterQueryReq) InterQueryResp {
@@ -619,12 +740,31 @@ func (n *Node) BroadcastInvalidate(ctx context.Context, namespace, key string) {
 			continue
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, _ = n.ExecuteInterQuery(reqCtx, m.MeshAddr, InterQueryReq{
+		resp, err := n.ExecuteInterQuery(reqCtx, m.MeshAddr, InterQueryReq{
 			Namespace: namespace,
 			Op:        OpInvalidate,
 			Key:       key,
 		})
 		cancel()
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.WarnContext(ctx, "jaydb cluster: broadcast invalidate failed",
+					"component", "cluster.mesh",
+					"op", "broadcast_invalidate",
+					"peer", m.MeshAddr,
+					"namespace", namespace,
+					"error", err)
+			}
+			continue
+		}
+		if resp != nil && resp.Err != "" {
+			slog.WarnContext(ctx, "jaydb cluster: broadcast invalidate peer error",
+				"component", "cluster.mesh",
+				"op", "broadcast_invalidate",
+				"peer", m.MeshAddr,
+				"namespace", namespace,
+				"error", resp.Err)
+		}
 	}
 }
 
@@ -663,12 +803,17 @@ func (n *Node) ExecuteInterQuery(ctx context.Context, targetNode string, req Int
 
 	resp, err := n.roundTrip(ctx, targetNode, req)
 	if err == nil {
-		metrics.ClusterForwardedRequests.WithLabelValues(targetNode, "success").Inc()
+		status := "success"
+		if resp != nil && resp.Err != "" {
+			status = "error"
+		}
+		metrics.ClusterForwardedRequests.WithLabelValues(targetNode, status).Inc()
 		return resp, nil
 	}
 
-	// One retry: if connection dropped or stale, retry on another pooled connection if ctx not expired
-	if ctx.Err() != nil {
+	// One retry on transient transport errors (e.g. stale pooled connection)
+	// when the caller context is still valid and the error is not deterministic.
+	if ctx.Err() != nil || errors.Is(err, ErrFrameTooLarge) || errors.Is(err, ErrPeerPoolClosed) {
 		metrics.ClusterForwardedRequests.WithLabelValues(targetNode, "error").Inc()
 		return nil, err
 	}
@@ -677,7 +822,11 @@ func (n *Node) ExecuteInterQuery(ctx context.Context, targetNode string, req Int
 		metrics.ClusterForwardedRequests.WithLabelValues(targetNode, "error").Inc()
 		return nil, err
 	}
-	metrics.ClusterForwardedRequests.WithLabelValues(targetNode, "success").Inc()
+	status := "success"
+	if resp != nil && resp.Err != "" {
+		status = "error"
+	}
+	metrics.ClusterForwardedRequests.WithLabelValues(targetNode, status).Inc()
 	return resp, nil
 }
 
@@ -691,10 +840,13 @@ func (n *Node) roundTrip(ctx context.Context, targetNode string, req InterQueryR
 		return nil, err
 	}
 
+	deadline := time.Now().Add(n.cfg.requestTimeout())
 	if d, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(d)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(n.cfg.requestTimeout()))
+		deadline = d
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		n.meshPool.DropConn(targetNode, conn)
+		return nil, fmt.Errorf("set mesh deadline for %s: %w", targetNode, err)
 	}
 
 	if err := writeBinaryReq(conn, req); err != nil {
@@ -708,7 +860,15 @@ func (n *Node) roundTrip(ctx context.Context, targetNode string, req InterQueryR
 		return nil, err
 	}
 
-	_ = conn.SetDeadline(time.Time{})
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		slog.WarnContext(ctx, "jaydb cluster: failed to clear mesh deadline, dropping connection",
+			"component", "cluster.mesh",
+			"op", "clear_deadline",
+			"peer", targetNode,
+			"error", err)
+		n.meshPool.DropConn(targetNode, conn)
+		return &resp, nil
+	}
 	n.meshPool.PutConn(targetNode, conn)
 	return &resp, nil
 }
@@ -797,16 +957,24 @@ func (n *Node) MeshPool() *MeshPool {
 
 // Close gracefully terminates node connection pool and memberlist.
 func (n *Node) Close() error {
+	var closeErr error
 	n.closeOnce.Do(func() {
 		n.cancel()
 
+		var errs []error
 		if n.mlist != nil {
-			_ = n.mlist.Leave(2 * time.Second)
-			_ = n.mlist.Shutdown()
+			if err := n.mlist.Leave(2 * time.Second); err != nil {
+				errs = append(errs, fmt.Errorf("memberlist leave: %w", err))
+			}
+			if err := n.mlist.Shutdown(); err != nil {
+				errs = append(errs, fmt.Errorf("memberlist shutdown: %w", err))
+			}
 		}
 
 		if n.meshLn != nil {
-			_ = n.meshLn.Close()
+			if err := n.meshLn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				errs = append(errs, fmt.Errorf("mesh listener close: %w", err))
+			}
 		}
 
 		if n.meshPool != nil {
@@ -814,9 +982,10 @@ func (n *Node) Close() error {
 		}
 
 		n.wg.Wait()
+		closeErr = errors.Join(errs...)
 	})
 
-	return nil
+	return closeErr
 }
 
 func writeLenPrefixed(h interface{ Write([]byte) (int, error) }, s string) {

@@ -3,6 +3,7 @@ package cluster
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"sync"
@@ -43,25 +44,25 @@ func writeBinaryReq(w io.Writer, req InterQueryReq) error {
 	valB := req.Value
 
 	if len(authB) > maxFrameFieldSize || len(authB) > math.MaxUint16 {
-		return errors.New("jaydb cluster: auth too large")
+		return fmt.Errorf("jaydb cluster: auth too large (%d bytes): %w", len(authB), ErrFrameTooLarge)
 	}
 	if len(nsB) > maxFrameFieldSize || len(nsB) > math.MaxUint16 {
-		return errors.New("jaydb cluster: namespace too large")
+		return fmt.Errorf("jaydb cluster: namespace too large (%d bytes): %w", len(nsB), ErrFrameTooLarge)
 	}
 	if len(keyB) > maxFrameFieldSize || len(keyB) > math.MaxUint16 {
-		return errors.New("jaydb cluster: key too large")
+		return fmt.Errorf("jaydb cluster: key too large (%d bytes): %w", len(keyB), ErrFrameTooLarge)
 	}
 	if len(etagB) > maxFrameFieldSize || len(etagB) > math.MaxUint16 {
-		return errors.New("jaydb cluster: expected etag too large")
+		return fmt.Errorf("jaydb cluster: expected etag too large (%d bytes): %w", len(etagB), ErrFrameTooLarge)
 	}
 	if len(valB) > maxFrameValueSize || len(valB) > math.MaxUint32 {
-		return errors.New("jaydb cluster: value too large")
+		return fmt.Errorf("jaydb cluster: value too large (%d bytes): %w", len(valB), ErrFrameTooLarge)
 	}
 
 	totalLen := 0
 	addPart := func(n int) error {
 		if n < 0 || totalLen > math.MaxInt-n {
-			return errors.New("jaydb cluster: request too large")
+			return fmt.Errorf("jaydb cluster: request too large: %w", ErrFrameTooLarge)
 		}
 		totalLen += n
 		return nil
@@ -350,7 +351,7 @@ func readBinaryResp(r io.Reader) (InterQueryResp, error) {
 		return InterQueryResp{Err: string(errBytes)}, nil
 	}
 	if status != 0 {
-		return InterQueryResp{}, errors.New("jaydb cluster: invalid response status")
+		return InterQueryResp{}, fmt.Errorf("jaydb cluster: invalid response status %d", status)
 	}
 
 	var hasObjBuf [1]byte
@@ -361,7 +362,7 @@ func readBinaryResp(r io.Reader) (InterQueryResp, error) {
 		return InterQueryResp{}, nil
 	}
 	if hasObjBuf[0] != 1 {
-		return InterQueryResp{}, errors.New("jaydb cluster: invalid response object flag")
+		return InterQueryResp{}, fmt.Errorf("jaydb cluster: invalid response object flag %d", hasObjBuf[0])
 	}
 
 	var lBuf [2]byte

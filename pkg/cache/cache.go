@@ -3,6 +3,7 @@ package cache
 import (
 	"container/list"
 	"context"
+	"fmt"
 	"hash/fnv"
 	"runtime/trace"
 	"sync"
@@ -257,6 +258,12 @@ func (m *Manager) Get(ctx context.Context, key string) (*storage.Object, error) 
 	}
 
 	defer func() {
+		if r := recover(); r != nil {
+			call.err = fmt.Errorf("cache singleflight panic: %v", r)
+			m.sfCalls.Delete(key)
+			close(call.done)
+			panic(r)
+		}
 		m.sfCalls.Delete(key)
 		close(call.done)
 	}()
