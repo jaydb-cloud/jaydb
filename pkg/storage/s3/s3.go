@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"runtime/trace"
@@ -19,7 +20,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 
-	"github.com/avivklas/jaydb/pkg/errreport"
 	"github.com/avivklas/jaydb/pkg/storage"
 )
 
@@ -184,7 +184,10 @@ func (d *Driver) Get(ctx context.Context, key string) (*storage.Object, error) {
 	}
 	defer func() {
 		if closeErr := out.Body.Close(); closeErr != nil {
-			errreport.ReportWarning(ctx, "storage.s3", "close_body", closeErr)
+			slog.WarnContext(ctx, "jaydb s3: failed to close response body",
+				"component", "storage.s3",
+				"op", "close_body",
+				"error", closeErr)
 		}
 	}()
 

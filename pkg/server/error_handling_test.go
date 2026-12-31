@@ -1,27 +1,22 @@
 package server
 
 import (
-	"context"
-	"sync"
+	"bytes"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/avivklas/jaydb/pkg/db"
-	"github.com/avivklas/jaydb/pkg/errreport"
 	"github.com/avivklas/jaydb/pkg/storage/memory"
 	"github.com/valyala/fasthttp"
 )
 
-func TestServerRecoversPanicAndReports(t *testing.T) {
-	prev := errreport.Default()
-	t.Cleanup(func() { errreport.SetDefault(prev) })
+func TestServerRecoversPanicAndLogs(t *testing.T) {
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
 
-	var mu sync.Mutex
-	var events []errreport.Event
-	errreport.SetDefault(errreport.ReporterFunc(func(_ context.Context, ev errreport.Event) {
-		mu.Lock()
-		events = append(events, ev)
-		mu.Unlock()
-	}))
+	var logBuf bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelError})))
 
 	database, err := db.Open(db.Options{Storage: memory.NewDriver()})
 	if err != nil {
@@ -53,10 +48,9 @@ func TestServerRecoversPanicAndReports(t *testing.T) {
 		t.Fatalf("status = %d, want 500", got)
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
-	if len(events) == 0 || events[0].Panic == nil {
-		t.Fatalf("expected panic event to be reported via errreport, got %+v", events)
+	logged := logBuf.String()
+	if !strings.Contains(logged, "panic in HTTP handler") || !strings.Contains(logged, "stack=") {
+		t.Fatalf("expected panic to be logged via slog with stack trace, got: %q", logged)
 	}
 }
 

@@ -7,10 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"runtime/debug"
 	"sync"
 	"time"
-
-	"github.com/avivklas/jaydb/pkg/errreport"
 )
 
 var (
@@ -97,9 +96,22 @@ func NewPeerPool(parentCtx context.Context, cfg PeerPoolConfig, parentNode *Node
 
 	// Proactively warm up connections in the background
 	go func() {
-		defer errreport.Recover(ctx, "cluster.pool", "warmup", slog.String("target", cfg.TargetAddr))
+		defer func() {
+			if r := recover(); r != nil {
+				slog.ErrorContext(ctx, "jaydb cluster: panic in peer pool warmup",
+					"component", "cluster.pool",
+					"op", "warmup",
+					"target", cfg.TargetAddr,
+					"panic", r,
+					"stack", string(debug.Stack()))
+			}
+		}()
 		if err := p.EnsureConnected(ctx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, ErrPeerPoolClosed) {
-			errreport.ReportWarning(ctx, "cluster.pool", "warmup", err, slog.String("target", cfg.TargetAddr))
+			slog.WarnContext(ctx, "jaydb cluster: peer pool warmup failed",
+				"component", "cluster.pool",
+				"op", "warmup",
+				"target", cfg.TargetAddr,
+				"error", err)
 		}
 	}()
 

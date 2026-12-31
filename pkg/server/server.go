@@ -9,12 +9,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"runtime/debug"
 	"strings"
 	"time"
 
 	"github.com/avivklas/jaydb/pkg/cluster"
 	"github.com/avivklas/jaydb/pkg/db"
-	"github.com/avivklas/jaydb/pkg/errreport"
 	"github.com/avivklas/jaydb/pkg/metrics"
 	"github.com/avivklas/jaydb/pkg/sharding"
 	"github.com/avivklas/jaydb/pkg/storage"
@@ -156,9 +156,13 @@ func (s *Server) handleRequestInner(ctx *fasthttp.RequestCtx) {
 	// Recover panics so a bad handler/middleware/driver cannot crash the FastHTTP worker/process.
 	defer func() {
 		if r := recover(); r != nil {
-			errreport.ReportPanic(context.Background(), "server", "handle_request", r,
-				slog.String("method", method),
-				slog.String("path_prefix", s.getPathPrefix(path)))
+			slog.Error("jaydb server: panic in HTTP handler",
+				"component", "server",
+				"op", "handle_request",
+				"method", method,
+				"path_prefix", s.getPathPrefix(path),
+				"panic", r,
+				"stack", string(debug.Stack()))
 			ctx.Error("internal server error", fasthttp.StatusInternalServerError)
 		}
 	}()
@@ -279,7 +283,11 @@ func (s *Server) forwardGetViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 
 	if err != nil {
 		metrics.RecordDBOperation("get", "error", duration)
-		errreport.ReportError(reqCtx, "server", "forward_get", err, slog.String("target_node", targetNode))
+		slog.ErrorContext(reqCtx, "jaydb server: mesh forward get failed",
+			"component", "server",
+			"op", "forward_get",
+			"target_node", targetNode,
+			"error", err)
 		if errors.Is(err, context.DeadlineExceeded) {
 			ctx.Error("mesh forward timeout", fasthttp.StatusGatewayTimeout)
 			return
@@ -294,14 +302,22 @@ func (s *Server) forwardGetViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 			return
 		}
 		metrics.RecordDBOperation("get", "error", duration)
-		errreport.ReportError(reqCtx, "server", "forward_get", errors.New(resp.Err), slog.String("target_node", targetNode))
+		slog.ErrorContext(reqCtx, "jaydb server: mesh forward get peer error",
+			"component", "server",
+			"op", "forward_get",
+			"target_node", targetNode,
+			"error", resp.Err)
 		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
 	if resp.Object == nil {
 		metrics.RecordDBOperation("get", "error", duration)
-		errreport.ReportError(reqCtx, "server", "forward_get", cluster.ErrIncompleteResponse, slog.String("target_node", targetNode))
-		ctx.Error("document not found", fasthttp.StatusNotFound)
+		slog.ErrorContext(reqCtx, "jaydb server: mesh forward get returned incomplete response",
+			"component", "server",
+			"op", "forward_get",
+			"target_node", targetNode,
+			"error", cluster.ErrIncompleteResponse)
+		ctx.Error("mesh peer returned incomplete response", fasthttp.StatusBadGateway)
 		return
 	}
 
@@ -346,7 +362,11 @@ func (s *Server) forwardPutViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 
 	if err != nil {
 		metrics.RecordDBOperation("put", "error", duration)
-		errreport.ReportError(reqCtx, "server", "forward_put", err, slog.String("target_node", targetNode))
+		slog.ErrorContext(reqCtx, "jaydb server: mesh forward put failed",
+			"component", "server",
+			"op", "forward_put",
+			"target_node", targetNode,
+			"error", err)
 		if errors.Is(err, context.DeadlineExceeded) {
 			ctx.Error("mesh forward timeout", fasthttp.StatusGatewayTimeout)
 			return
@@ -363,14 +383,22 @@ func (s *Server) forwardPutViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 			return
 		}
 		metrics.RecordDBOperation("put", "error", duration)
-		errreport.ReportError(reqCtx, "server", "forward_put", errors.New(resp.Err), slog.String("target_node", targetNode))
+		slog.ErrorContext(reqCtx, "jaydb server: mesh forward put peer error",
+			"component", "server",
+			"op", "forward_put",
+			"target_node", targetNode,
+			"error", resp.Err)
 		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
 	if resp.Object == nil {
 		metrics.RecordDBOperation("put", "error", duration)
-		errreport.ReportError(reqCtx, "server", "forward_put", cluster.ErrIncompleteResponse, slog.String("target_node", targetNode))
-		ctx.Error("put returned no object", fasthttp.StatusInternalServerError)
+		slog.ErrorContext(reqCtx, "jaydb server: mesh forward put returned incomplete response",
+			"component", "server",
+			"op", "forward_put",
+			"target_node", targetNode,
+			"error", cluster.ErrIncompleteResponse)
+		ctx.Error("put returned no object", fasthttp.StatusBadGateway)
 		return
 	}
 
@@ -382,7 +410,10 @@ func (s *Server) forwardPutViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 	respBody, err := json.Marshal(meta)
 	if err != nil {
 		metrics.RecordDBOperation("put", "error", duration)
-		errreport.ReportError(reqCtx, "server", "forward_put_marshal", err)
+		slog.ErrorContext(reqCtx, "jaydb server: failed to encode forward put response",
+			"component", "server",
+			"op", "forward_put_marshal",
+			"error", err)
 		ctx.Error("failed to encode response", fasthttp.StatusInternalServerError)
 		return
 	}
@@ -410,7 +441,11 @@ func (s *Server) forwardDeleteViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.C
 
 	if err != nil {
 		metrics.RecordDBOperation("delete", "error", duration)
-		errreport.ReportError(reqCtx, "server", "forward_delete", err, slog.String("target_node", targetNode))
+		slog.ErrorContext(reqCtx, "jaydb server: mesh forward delete failed",
+			"component", "server",
+			"op", "forward_delete",
+			"target_node", targetNode,
+			"error", err)
 		if errors.Is(err, context.DeadlineExceeded) {
 			ctx.Error("mesh forward timeout", fasthttp.StatusGatewayTimeout)
 			return
@@ -431,7 +466,11 @@ func (s *Server) forwardDeleteViaMesh(ctx *fasthttp.RequestCtx, reqCtx context.C
 			return
 		}
 		metrics.RecordDBOperation("delete", "error", duration)
-		errreport.ReportError(reqCtx, "server", "forward_delete", errors.New(resp.Err), slog.String("target_node", targetNode))
+		slog.ErrorContext(reqCtx, "jaydb server: mesh forward delete peer error",
+			"component", "server",
+			"op", "forward_delete",
+			"target_node", targetNode,
+			"error", resp.Err)
 		ctx.Error("internal storage error", fasthttp.StatusInternalServerError)
 		return
 	}
@@ -462,7 +501,10 @@ func (s *Server) handleGet(ctx *fasthttp.RequestCtx, key string) {
 			return
 		}
 		metrics.RecordDBOperation("get", "error", duration)
-		errreport.ReportError(reqCtx, "server", "handle_get", err)
+		slog.ErrorContext(reqCtx, "jaydb server: get failed",
+			"component", "server",
+			"op", "handle_get",
+			"error", err)
 		if errors.Is(err, context.DeadlineExceeded) {
 			ctx.Error("storage request timed out", fasthttp.StatusGatewayTimeout)
 			return
@@ -526,7 +568,10 @@ func (s *Server) handlePut(ctx *fasthttp.RequestCtx, key string) {
 			return
 		}
 		metrics.RecordDBOperation("put", "error", duration)
-		errreport.ReportError(reqCtx, "server", "handle_put", err)
+		slog.ErrorContext(reqCtx, "jaydb server: put failed",
+			"component", "server",
+			"op", "handle_put",
+			"error", err)
 		if errors.Is(err, context.DeadlineExceeded) {
 			ctx.Error("storage request timed out", fasthttp.StatusGatewayTimeout)
 			return
@@ -538,7 +583,10 @@ func (s *Server) handlePut(ctx *fasthttp.RequestCtx, key string) {
 	respBody, err := json.Marshal(meta)
 	if err != nil {
 		metrics.RecordDBOperation("put", "error", duration)
-		errreport.ReportError(reqCtx, "server", "handle_put_marshal", err)
+		slog.ErrorContext(reqCtx, "jaydb server: failed to encode put response",
+			"component", "server",
+			"op", "handle_put_marshal",
+			"error", err)
 		ctx.Error("failed to encode response", fasthttp.StatusInternalServerError)
 		return
 	}
@@ -586,7 +634,10 @@ func (s *Server) handleDelete(ctx *fasthttp.RequestCtx, key string) {
 			return
 		}
 		metrics.RecordDBOperation("delete", "error", duration)
-		errreport.ReportError(reqCtx, "server", "handle_delete", err)
+		slog.ErrorContext(reqCtx, "jaydb server: delete failed",
+			"component", "server",
+			"op", "handle_delete",
+			"error", err)
 		if errors.Is(err, context.DeadlineExceeded) {
 			ctx.Error("storage request timed out", fasthttp.StatusGatewayTimeout)
 			return
@@ -626,7 +677,10 @@ func (s *Server) handleList(ctx *fasthttp.RequestCtx, prefix string) {
 			return
 		}
 		metrics.RecordDBOperation("list", "error", duration)
-		errreport.ReportError(reqCtx, "server", "handle_list", err)
+		slog.ErrorContext(reqCtx, "jaydb server: list failed",
+			"component", "server",
+			"op", "handle_list",
+			"error", err)
 		if errors.Is(err, context.DeadlineExceeded) {
 			ctx.Error("storage request timed out", fasthttp.StatusGatewayTimeout)
 			return
@@ -638,7 +692,10 @@ func (s *Server) handleList(ctx *fasthttp.RequestCtx, prefix string) {
 	buf := new(bytes.Buffer)
 	if err := json.NewEncoder(buf).Encode(items); err != nil {
 		metrics.RecordDBOperation("list", "error", duration)
-		errreport.ReportError(reqCtx, "server", "handle_list_encode", err)
+		slog.ErrorContext(reqCtx, "jaydb server: failed to encode list response",
+			"component", "server",
+			"op", "handle_list_encode",
+			"error", err)
 		ctx.Error("failed to encode response", fasthttp.StatusInternalServerError)
 		return
 	}

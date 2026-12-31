@@ -13,7 +13,6 @@ import (
 	"github.com/avivklas/jaydb/pkg/cache"
 	"github.com/avivklas/jaydb/pkg/cluster"
 	"github.com/avivklas/jaydb/pkg/encoding"
-	"github.com/avivklas/jaydb/pkg/errreport"
 	"github.com/avivklas/jaydb/pkg/sharding"
 	"github.com/avivklas/jaydb/pkg/storage"
 	"github.com/avivklas/jaydb/pkg/storage/memory"
@@ -333,11 +332,7 @@ func (d *database) Get(ctx context.Context, key string, dest any) (*Meta, error)
 			}
 			// Guard protocol anomaly: a peer answered with neither an object nor an error.
 			if err == nil && resp.Object == nil {
-				incompleteErr := fmt.Errorf("inter-query to %s: %w", targetNode, cluster.ErrIncompleteResponse)
-				errreport.ReportError(ctx, "db", "interquery_get", incompleteErr,
-					slog.String("target_node", targetNode),
-					slog.String("namespace", d.opts.Namespace))
-				return nil, incompleteErr
+				return nil, fmt.Errorf("inter-query to %s: %w", targetNode, cluster.ErrIncompleteResponse)
 			}
 			// Transport failure: fall through to a local read. The document
 			// lives in the same cold storage regardless of which node reads it,
@@ -350,9 +345,12 @@ func (d *database) Get(ctx context.Context, key string, dest any) (*Meta, error)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			errreport.ReportWarning(ctx, "db", "interquery_get_fallback", err,
-				slog.String("target_node", targetNode),
-				slog.String("namespace", d.opts.Namespace))
+			slog.WarnContext(ctx, "jaydb: inter-query read failed, falling back to local storage",
+				"component", "db",
+				"op", "interquery_get_fallback",
+				"target_node", targetNode,
+				"namespace", d.opts.Namespace,
+				"error", err)
 			nonOwner = true
 			// Fall through to local read below.
 		}

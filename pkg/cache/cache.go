@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/avivklas/jaydb/pkg/errreport"
 	"github.com/avivklas/jaydb/pkg/storage"
 )
 
@@ -261,7 +260,6 @@ func (m *Manager) Get(ctx context.Context, key string) (*storage.Object, error) 
 	defer func() {
 		if r := recover(); r != nil {
 			call.err = fmt.Errorf("cache singleflight panic: %v", r)
-			errreport.ReportPanic(ctx, "cache", "singleflight_get", r)
 			m.sfCalls.Delete(key)
 			close(call.done)
 			panic(r)

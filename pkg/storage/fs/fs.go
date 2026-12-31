@@ -3,6 +3,7 @@ package fs
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,7 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/avivklas/jaydb/pkg/errreport"
 	"github.com/avivklas/jaydb/pkg/storage"
 )
 
@@ -172,14 +172,14 @@ func (d *Driver) Put(ctx context.Context, key string, value []byte, expectedETag
 	tmpPath := fmt.Sprintf("%s.tmp.%d", filePath, time.Now().UnixNano())
 	if err := os.WriteFile(tmpPath, value, 0600); err != nil {
 		if rmErr := os.Remove(tmpPath); rmErr != nil && !os.IsNotExist(rmErr) {
-			errreport.ReportWarning(ctx, "storage.fs", "cleanup_temp_file", rmErr)
+			return nil, fmt.Errorf("fs storage write temp file error: %w", errors.Join(err, fmt.Errorf("cleanup temp file: %w", rmErr)))
 		}
 		return nil, fmt.Errorf("fs storage write temp file error: %w", err)
 	}
 
 	if err := os.Rename(tmpPath, filePath); err != nil {
 		if rmErr := os.Remove(tmpPath); rmErr != nil && !os.IsNotExist(rmErr) {
-			errreport.ReportWarning(ctx, "storage.fs", "cleanup_temp_file", rmErr)
+			return nil, fmt.Errorf("fs storage atomic rename error: %w", errors.Join(err, fmt.Errorf("cleanup temp file: %w", rmErr)))
 		}
 		return nil, fmt.Errorf("fs storage atomic rename error: %w", err)
 	}
